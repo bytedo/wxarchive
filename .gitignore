@@ -1,0 +1,46 @@
+# Python 环境、缓存与编辑器状态
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 前端依赖与构建中间产物
+node_modules/
+.vite/
+*.tsbuildinfo
+app/dist/
+app/src-tauri/target/
+
+# 本地运行数据、打包暂存与发布产物
+cache/
+outputs/
+导出文件/
+work/
+build/
+dist/
+*.exe
+*.res
+*.spec
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.log
+.env
+.env.*
+!.env.example
+
+# 暂不公开的内部技术文档目录
+docs/
+
+# 固定外部媒体解码二进制及大型上游源码压缩包（由构建脚本按固定 SHA-256 按需下载与编译）
+resources/image/runtime/*.exe
+resources/image/sources/*.tar.gz
+resources/image/build/
+resources/silk/*.exe
+resources/*.part

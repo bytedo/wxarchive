@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>微信归档</title>
+  <rect width="64" height="64" rx="15" fill="#1C1E22"/>
+  <path d="M21 16h22a7 7 0 0 1 7 7v16a7 7 0 0 1-7 7H26l-10 6V23a7 7 0 0 1 5-6.71V16Z" fill="#F5F6F8"/>
+  <path d="M25 25v14M32 27h9M32 34h6" fill="none" stroke="#1C1E22" stroke-width="3.8" stroke-linecap="round"/>
+</svg>

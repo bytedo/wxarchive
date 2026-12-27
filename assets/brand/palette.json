@@ -1,0 +1,42 @@
+{
+  "name": "微信归档 · 对话入册",
+  "version": 1,
+  "colors": {
+    "canvas": "#FFFFFF",
+    "sidebar": "#F1F4F2",
+    "paper": "#F4F7F5",
+    "surface": "#F6F8F7",
+    "hover": "#EBF0ED",
+    "pressed": "#DFE7E1",
+    "border": "#D7DED9",
+    "control_border": "#7C8B81",
+    "divider": "#E5EBE7",
+    "text": "#202823",
+    "secondary": "#59665F",
+    "muted": "#6B786F",
+    "primary": "#0B8047",
+    "primary_hover": "#096F3D",
+    "primary_pressed": "#075B32",
+    "brand": "#07C160",
+    "brand_hover": "#06AD56",
+    "brand_pressed": "#059849",
+    "on_primary": "#FFFFFF",
+    "selected": "#E7F5EC",
+    "selected_text": "#0A7440",
+    "focus": "#0A7440",
+    "success": "#0A7440",
+    "avatar": "#E6ECE8",
+    "avatar_text": "#506458",
+    "link": "#46658A",
+    "danger": "#B53939",
+    "danger_soft": "#FFF1EE",
+    "warning": "#8A5A13",
+    "warning_soft": "#FFF5E4"
+  },
+  "contrast": {
+    "small_text_minimum": 4.5,
+    "focus_minimum": 3,
+    "control_boundary_minimum": 3,
+    "brand_usage": "仅用于品牌标识与不承担状态含义的装饰；带白字操作使用 primary。"
+  }
+}

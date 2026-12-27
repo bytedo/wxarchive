@@ -1,0 +1,20 @@
+{
+  "files": [
+    {
+      "path": "silk/silk_codec.exe",
+      "version": "1.0.9-adapter-1",
+      "source_url": "https://codeload.github.com/kn007/silk-v3-decoder/tar.gz/507be6bca8ce1fb977a061481f1d79e8c610e309",
+      "build": "scripts/build_silk_decoder.py; SDK sources and license retained under resources/silk",
+      "sha256": "31e211538515c9b838d8266218fb5d679f5ed3dcab6f006cd0d18170a3b62a88"
+    },
+    {
+      "path": "image/runtime/ffmpeg.exe",
+      "version": "n9.0.2-48-gd4070a14ce-wechat-image-native-hevc",
+      "source_url": "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/d4070a14cecc7e29eb278f9b6036c2284255f70d",
+      "build": "resources/image/build_decoder.py; complete fixed sources, recipe and notices under resources/image",
+      "component": "image",
+      "byte_length": 2106880,
+      "sha256": "2654caa67df011ab6ac59da732b80d24f066d4634158cdb9e9abe7611a40b7a4"
+    }
+  ]
+}

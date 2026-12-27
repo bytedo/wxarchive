@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "ok": true,
+  "runtime_files": [
+    {
+      "path": "runtime/ffmpeg.exe",
+      "byte_length": 2106880,
+      "sha256": "2654caa67df011ab6ac59da732b80d24f066d4634158cdb9e9abe7611a40b7a4"
+    }
+  ],
+  "machine": "AMD64",
+  "imports": [
+    "KERNEL32.dll",
+    "SHELL32.dll",
+    "bcrypt.dll",
+    "msvcrt.dll"
+  ],
+  "version": "ffmpeg version n9.0.2-48-gd4070a14ce-wechat-image-native-hevc Copyright (c) 2000-2026 the FFmpeg developers\r\nbuilt with gcc 15.2.0 (GCC)\r\nconfiguration: --target-os=mingw32 --arch=x86_64 --cc=gcc --cxx=g++ --ar=ar --ranlib=ranlib --nm=nm --disable-autodetect --disable-everything --disable-network --disable-gpl --disable-nonfree --enable-version3 --disable-x86asm --disable-shared --enable-static --enable-small --disable-debug --disable-doc --disable-ffplay --disable-ffprobe --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avfilter --enable-swscale --enable-avutil --disable-avdevice --disable-swresample --enable-w32threads --enable-decoder=hevc --enable-parser=hevc --enable-encoder=png --enable-demuxer=hevc --enable-muxer=image2pipe --enable-protocol=pipe --enable-filter='buffer,buffersink,format,scale' --enable-zlib --extra-cflags='-I<build-prefix>/include' --extra-ldflags='-L<build-prefix>/lib -static -static-libgcc' --extra-version=wechat-image-native-hevc --prefix='<build-prefix>'\r\nlibavutil      61.  1.102 / 61.  1.102\r\nlibavcodec     63.  1.102 / 63.  1.102\r\nlibavformat    63.  1.102 / 63.  1.102\r\nlibavfilter    12.  1.102 / 12.  1.102\r\nlibswscale     10.  1.102 / 10.  1.102\r\n\r\nExiting with exit code 0\r\n",
+  "license": "ffmpeg is free software; you can redistribute it and/or modify\r\nit under the terms of the GNU Lesser General Public License as published by\r\nthe Free Software Foundation; either version 3 of the License, or\r\n(at your option) any later version.\r\n\r\nffmpeg is distributed in the hope that it will be useful,\r\nbut WITHOUT ANY WARRANTY; without even the implied warranty of\r\nMERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the\r\nGNU Lesser General Public License for more details.\r\n\r\nYou should have received a copy of the GNU Lesser General Public License\r\nalong with ffmpeg.  If not, see <http://www.gnu.org/licenses/>.\r\n",
+  "decoders": [
+    "hevc"
+  ],
+  "encoders": [
+    "png"
+  ],
+  "demuxers": [
+    "hevc"
+  ],
+  "muxers": [
+    "image2pipe"
+  ],
+  "input_protocols": [
+    "pipe"
+  ],
+  "output_protocols": [
+    "pipe"
+  ],
+  "gpl_enabled": false,
+  "nonfree_enabled": false,
+  "network_enabled": false,
+  "zlib_enabled": true,
+  "actual_converter_validation": {
+    "ok": true,
+    "decoder": "resources/image/runtime/ffmpeg.exe",
+    "byte_length": 2106880,
+    "sha256": "2654caa67df011ab6ac59da732b80d24f066d4634158cdb9e9abe7611a40b7a4",
+    "codec_path_injected_only": true,
+    "actual_converter_results": [
+      {
+        "case": "static",
+        "format": "PNG",
+        "size": [
+          32,
+          24
+        ],
+        "frames": 1,
+        "byte_length": 109
+      },
+      {
+        "case": "transparent",
+        "format": "GIF",
+        "size": [
+          32,
+          24
+        ],
+        "frames": 1,
+        "byte_length": 113
+      },
+      {
+        "case": "two-frame",
+        "format": "GIF",
+        "size": [
+          32,
+          24
+        ],
+        "frames": 2,
+        "byte_length": 193
+      }
+    ]
+  },
+  "limits": "Candidate tested with injected codec path; root manifest/bundle integration is separate."
+}

@@ -1,0 +1,11 @@
+{
+  "component": "Skype SILK SDK",
+  "version": "1.0.9",
+  "source_url": "https://codeload.github.com/kn007/silk-v3-decoder/tar.gz/507be6bca8ce1fb977a061481f1d79e8c610e309",
+  "commit": "507be6bca8ce1fb977a061481f1d79e8c610e309",
+  "upstream_archive_sha256": "d9ee6a2c5ee411f29f3ef31b4a43c238d8aaf942640792012db1ee348b147a38",
+  "sdk_archive_sha256": "9aa96dd9d11f9854300043d64769d0d9dc49f8626be572b38ddd347eb59878ae",
+  "sdk_files": 138,
+  "license": "BSD redistribution terms, see SILK-LICENSE.txt",
+  "adapter": "silk_codec.c (project-authored; upstream wrappers are not included)"
+}

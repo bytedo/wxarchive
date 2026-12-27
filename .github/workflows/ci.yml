@@ -1,0 +1,121 @@
+name: CI
+
+# CI 严格仅运行合成数据测试，绝不触碰本机真实微信进程或账号。
+env:
+  MOMENTS_REAL_SCAN: ''
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+on:
+  push:
+    branches: ['main']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Windows x64 全量测试与编译检查
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure long TEMP path (avoid Windows 8.3 short path mismatch)
+        shell: pwsh
+        run: |
+          $longTmp = Join-Path $env:RUNNER_TEMP 'wxtmp'
+          New-Item -ItemType Directory -Force -Path $longTmp | Out-Null
+          $resolvedTmp = (Get-Item -LiteralPath $longTmp).FullName
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "TEMP=$resolvedTmp"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "TMP=$resolvedTmp"
+          Write-Host "Configured long TEMP/TMP: $resolvedTmp"
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Configure MinGW-w64 toolchain
+        shell: pwsh
+        run: |
+          $mingwCandidates = @(
+            'C:\msys64\mingw64\bin',
+            'C:\mingw64\bin',
+            'C:\ProgramData\mingw64\mingw64\bin'
+          )
+          foreach ($dir in $mingwCandidates) {
+            if (Test-Path (Join-Path $dir 'g++.exe')) {
+              Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
+              $env:PATH = "$dir;$env:PATH"
+              break
+            }
+          }
+          gcc --version | Select-Object -First 1
+          g++ --version | Select-Object -First 1
+          windres --version | Select-Object -First 1
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          & .venv\Scripts\python.exe -m pip install --upgrade pip
+          & .venv\Scripts\python.exe -m pip install -r requirements.txt
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $PWD '.venv\Scripts')
+
+      - name: Restore cached SILK & FFmpeg decoders
+        id: cache-decoders
+        uses: actions/cache@v4
+        with:
+          path: |
+            resources/silk/silk_codec.exe
+            resources/image/runtime/ffmpeg.exe
+            work/webview2_sdk
+          key: decoders-win64-${{ hashFiles('resources/silk/source.json', 'resources/silk/silk_codec.c', 'resources/image/source.json', 'resources/image/build_decoder.py') }}
+
+      - name: Build or verify pinned media decoders
+        shell: pwsh
+        run: |
+          python scripts/setup_resources.py --build-missing --sync-manifest
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Static syntax checks
+        shell: pwsh
+        run: |
+          python -m compileall -q -x "(\.venv|node_modules|work|outputs)" backend scripts tests
+          node --check backend/web/moments.js
+
+      - name: Run full Python synthetic regression suite
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -q
+
+      - name: Typecheck and build desktop frontend
+        working-directory: app
+        run: npm run build
+
+      - name: Compile-check native C++17 WebView2 host
+        shell: pwsh
+        run: |
+          python -c "import sys; sys.path.insert(0, 'scripts'); from build_release import ensure_webview2_sdk; print(ensure_webview2_sdk())"
+          New-Item -ItemType Directory -Force -Path work/ci-host | Out-Null
+          windres app/native-host/app.rc -O coff -o work/ci-host/app.res
+          g++ -std=c++17 -O2 -s -Wall -Wextra -mwindows -municode `
+            app/native-host/main.cpp work/ci-host/app.res `
+            -Iwork/webview2_sdk/include `
+            -o work/ci-host/wxarchive-check.exe `
+            -lole32 -loleaut32 -lshell32 -lshlwapi -ldwmapi -luuid -lcomdlg32 `
+            -static-libgcc -static-libstdc++ "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic"
+          Get-Item work/ci-host/wxarchive-check.exe | Select-Object Name, Length

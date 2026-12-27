@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私密报告
+    url: ../../security/advisories/new
+    about: 如涉及鉴权、路径安全、隐私泄露或 XSS/CSP 问题，请通过私密安全公告提交，勿公开发布。

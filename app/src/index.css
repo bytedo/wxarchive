@@ -1,0 +1,162 @@
+@import 'tailwindcss';
+
+/* 手动切换深色模式支持（通过 html.dark 控制） */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --bg-canvas: #ffffff;
+    --bg-rail: #f7f7f8;
+    --bg-sidebar: #fafafb;
+    --bg-elevated: #ffffff;
+    --bg-subtle: #f1f2f4;
+    --bg-hover: rgba(15, 20, 30, 0.045);
+    --bg-active: rgba(15, 20, 30, 0.075);
+    --bg-glass: rgba(255, 255, 255, 0.84);
+
+    --border-hairline: rgba(15, 20, 30, 0.075);
+    --border-subtle: rgba(15, 20, 30, 0.12);
+
+    --text-primary: #18191c;
+    --text-secondary: #646873;
+    --text-tertiary: #9297a3;
+
+    --accent: #2b6cb0;
+    --accent-soft: rgba(43, 108, 176, 0.1);
+    --online: #2f7d57;
+    --danger: #c93b3b;
+    --warning: #b07219;
+
+    --bubble-out: #ddf0e4;
+    --bubble-out-text: #162920;
+    --bubble-in: #f4f5f7;
+    --bubble-in-text: #18191c;
+
+    --shadow-soft: 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+    --shadow-float: 0 14px 40px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.05), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+    --shadow-island: 0 12px 32px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(255, 255, 255, 0.12) inset;
+  }
+
+  .dark {
+    color-scheme: dark;
+    --bg-canvas: #141518;
+    --bg-rail: #191a1e;
+    --bg-sidebar: #16171b;
+    --bg-elevated: #1e2026;
+    --bg-subtle: #23252b;
+    --bg-hover: rgba(255, 255, 255, 0.06);
+    --bg-active: rgba(255, 255, 255, 0.10);
+    --bg-glass: rgba(24, 25, 29, 0.84);
+
+    --border-hairline: rgba(255, 255, 255, 0.085);
+    --border-subtle: rgba(255, 255, 255, 0.13);
+
+    --text-primary: #eceef2;
+    --text-secondary: #9499a6;
+    --text-tertiary: #686d7a;
+
+    --accent: #68a8ee;
+    --accent-soft: rgba(104, 168, 238, 0.16);
+    --online: #58b884;
+    --danger: #e56464;
+    --warning: #e0a84b;
+
+    --bubble-out: #203b2f;
+    --bubble-out-text: #e5f2ea;
+    --bubble-in: #22242a;
+    --bubble-in-text: #eceef2;
+
+    --shadow-soft: 0 4px 16px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+    --shadow-float: 0 20px 50px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+    --shadow-island: 0 16px 40px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.14) inset;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-hairline);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI Variable', 'Microsoft YaHei UI', sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* 苹果极简悬浮细滚动条 */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 999px;
+    transition: background-color 180ms ease;
+  }
+
+  *:hover::-webkit-scrollbar-thumb {
+    background: rgba(128, 128, 134, 0.28);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(128, 128, 134, 0.5);
+  }
+}
+
+/* 通用玻璃磨砂工具类 */
+.apple-glass {
+  background: var(--bg-glass);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+}
+
+/* 图片加载微光骨架（纯 CSS 合成动画，零主线程消耗） */
+@keyframes shimmer-sweep {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.media-shimmer {
+  background: linear-gradient(
+    110deg,
+    var(--bg-subtle) 30%,
+    var(--bg-hover) 50%,
+    var(--bg-subtle) 70%
+  );
+  background-size: 200% 100%;
+  animation: shimmer-sweep 1.6s linear infinite;
+}
+
+/* Tauri 自定义无边框标题栏拖动区 */
+[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* 等宽数字排版 */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,201 @@
+/* 微信归档离线阅读器 · 克制极简双主题设计令牌（零外链，内联嵌入每份离线归档） */
+:root {
+  color-scheme: light dark;
+  --color-paper: #F7F7F8;
+  --color-panel: #FFFFFF;
+  --color-surface: #FAFAFB;
+  --color-soft: #F1F2F4;
+  --color-glass: rgba(255, 255, 255, 0.86);
+  --color-ink: #18191C;
+  --color-secondary: #646873;
+  --color-tertiary: #9297A3;
+  --color-rule: rgba(15, 20, 30, 0.08);
+  --color-border: rgba(15, 20, 30, 0.12);
+  --color-control-border: rgba(15, 20, 30, 0.14);
+
+  /* 全局主交互采用克制墨黑 + 柔和石板蓝 */
+  --color-brand: #18191C;
+  --color-accent: #18191C;
+  --color-accent-hover: #2C2E35;
+  --color-accent-pressed: #0F1012;
+  --color-accent-soft: rgba(24, 25, 28, 0.07);
+  --color-on-accent: #FFFFFF;
+  --color-danger: #C93B3B;
+  --color-danger-soft: rgba(201, 59, 59, 0.10);
+  --color-warning: #A16207;
+  --color-warning-soft: rgba(180, 120, 20, 0.10);
+  --color-link: #2B6CB0;
+  --color-link-soft: rgba(43, 108, 176, 0.10);
+  --color-hover: rgba(15, 20, 30, 0.045);
+  --color-pressed: rgba(15, 20, 30, 0.08);
+  --color-active: #18191C;
+  --color-selected-text: #FFFFFF;
+  --color-focus: #2B6CB0;
+  --color-success: #2F7D57;
+
+  /* 无头像默认占位：5 组低饱和莫兰迪中性石色单字印章（零人形剪影） */
+  --color-avatar: #E8EAEF;
+  --color-avatar-ink: #49505B;
+  --av-0-bg: #E8EAEF; --av-0-ink: #49505B;
+  --av-1-bg: #EFECE7; --av-1-ink: #5A534B;
+  --av-2-bg: #E6ECF2; --av-2-ink: #445566;
+  --av-3-bg: #ECECED; --av-3-ink: #505358;
+  --av-4-bg: #EFEBF0; --av-4-ink: #564D5A;
+
+  --color-highlight: #FDEEB2;
+  --color-highlight-ink: #18191C;
+  --color-viewer-text: #F5F6F8;
+  --color-transparent: transparent;
+  --color-viewer: rgba(14, 15, 18, 0.95);
+  --color-backdrop: rgba(10, 12, 16, 0.70);
+  --color-inverse-muted: rgba(255, 255, 255, 0.64);
+  --color-inverse-hover: rgba(255, 255, 255, 0.12);
+
+  /* 聊天阅读器 · 清雅青瓷微绿气泡（贴近微信又低饱和久看不腻） */
+  --color-chat-paper: #F5F6F8;
+  --color-chat-panel: #FFFFFF;
+  --color-chat-glass: rgba(255, 255, 255, 0.88);
+  --color-chat-ink: #18191C;
+  --color-chat-secondary: #646873;
+  --color-chat-soft: #ECEEF2;
+  --color-chat-border: rgba(15, 20, 30, 0.10);
+  --color-chat-rule: rgba(15, 20, 30, 0.075);
+  --color-chat-control-border: rgba(15, 20, 30, 0.12);
+  --color-chat-hover: rgba(15, 20, 30, 0.045);
+  --color-chat-pressed: rgba(15, 20, 30, 0.08);
+  --color-chat-bubble: #DDF0E4;
+  --color-chat-bubble-border: rgba(32, 96, 62, 0.12);
+  --color-chat-bubble-ink: #162920;
+  --color-chat-bubble-in: #FFFFFF;
+  --color-chat-bubble-in-border: rgba(15, 20, 30, 0.075);
+  --color-chat-bubble-in-ink: #18191C;
+  --color-chat-quote-bg: rgba(15, 20, 30, 0.045);
+  --color-chat-quote-out-bg: rgba(26, 74, 48, 0.075);
+  --color-chat-quote-bar: rgba(15, 20, 30, 0.22);
+  --color-chat-quote-out-bar: rgba(38, 104, 68, 0.36);
+  --color-chat-avatar: #E8EAEF;
+  --color-chat-avatar-ink: #49505B;
+  --color-chat-backdrop: rgba(12, 14, 18, 0.74);
+  --color-bubble: var(--color-chat-bubble);
+
+  /* 克制平面层次与微投影 */
+  --shadow-xs: 0 1px 2px rgba(15, 20, 30, 0.04);
+  --shadow-card: 0 1px 3px rgba(15, 20, 30, 0.03);
+  --shadow-bubble: 0 1px 2px rgba(15, 20, 30, 0.035);
+  --shadow-float: 0 12px 32px rgba(15, 20, 30, 0.10), 0 2px 6px rgba(15, 20, 30, 0.04);
+
+  --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Noto Sans CJK SC", "Microsoft YaHei UI", sans-serif;
+  --font-numeric: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Bahnschrift", "DIN Alternate", sans-serif;
+  --font-mono: "SF Mono", "Cascadia Mono", "Consolas", monospace;
+  --text-title: 19px;
+  --text-heading: 15.5px;
+  --text-body: 14.75px;
+  --text-secondary: 13.5px;
+  --text-caption: 12.5px;
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 24px;
+  --space-2xl: 32px;
+  --space-3xl: 40px;
+  --space-4xl: 48px;
+  --radius-card: 14px;
+  --radius-control: 9px;
+  --radius-media: 10px;
+  --radius-pill: 999px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-short: 140ms;
+  --dur-medium: 220ms;
+}
+
+/* 系统深色偏好与手动暗色统一走单一令牌集（由首帧内联脚本在绘制前同步写入 data-theme="dark" 消除双份样式体积） */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-paper: #121316;
+  --color-panel: #1A1B1F;
+  --color-surface: #17181C;
+  --color-soft: #23252B;
+  --color-glass: rgba(22, 23, 27, 0.86);
+  --color-ink: #ECEEF2;
+  --color-secondary: #9499A6;
+  --color-tertiary: #686D7A;
+  --color-rule: rgba(255, 255, 255, 0.085);
+  --color-border: rgba(255, 255, 255, 0.13);
+  --color-control-border: rgba(255, 255, 255, 0.14);
+  --color-brand: #ECEEF2;
+  --color-accent: #ECEEF2;
+  --color-accent-hover: #FFFFFF;
+  --color-accent-pressed: #D5D8DF;
+  --color-accent-soft: rgba(255, 255, 255, 0.08);
+  --color-on-accent: #141518;
+  --color-danger: #E56464;
+  --color-danger-soft: rgba(229, 100, 100, 0.15);
+  --color-warning: #E0A84B;
+  --color-warning-soft: rgba(224, 168, 75, 0.14);
+  --color-link: #68A8EE;
+  --color-link-soft: rgba(104, 168, 238, 0.16);
+  --color-hover: rgba(255, 255, 255, 0.06);
+  --color-pressed: rgba(255, 255, 255, 0.10);
+  --color-active: #ECEEF2;
+  --color-selected-text: #141518;
+  --color-focus: #68A8EE;
+  --color-success: #58B884;
+
+  --color-avatar: #282B32;
+  --color-avatar-ink: #C2C7D0;
+  --av-0-bg: #282B32; --av-0-ink: #C2C7D0;
+  --av-1-bg: #2E2B28; --av-1-ink: #CBC4BC;
+  --av-2-bg: #252C34; --av-2-ink: #BDCAD8;
+  --av-3-bg: #2A2B2E; --av-3-ink: #C4C6CC;
+  --av-4-bg: #2D2930; --av-4-ink: #C9C1CE;
+
+  --color-highlight: rgba(250, 204, 21, 0.25);
+  --color-highlight-ink: #FCE588;
+  --color-viewer: rgba(10, 11, 13, 0.96);
+  --color-backdrop: rgba(0, 0, 0, 0.82);
+
+  --color-chat-paper: #121316;
+  --color-chat-panel: #1A1B1F;
+  --color-chat-glass: rgba(22, 23, 27, 0.88);
+  --color-chat-ink: #ECEEF2;
+  --color-chat-secondary: #9499A6;
+  --color-chat-soft: #23252B;
+  --color-chat-border: rgba(255, 255, 255, 0.12);
+  --color-chat-rule: rgba(255, 255, 255, 0.08);
+  --color-chat-control-border: rgba(255, 255, 255, 0.14);
+  --color-chat-hover: rgba(255, 255, 255, 0.06);
+  --color-chat-pressed: rgba(255, 255, 255, 0.10);
+  --color-chat-bubble: #203B2F;
+  --color-chat-bubble-border: rgba(130, 210, 165, 0.15);
+  --color-chat-bubble-ink: #E5F2EA;
+  --color-chat-bubble-in: #22242A;
+  --color-chat-bubble-in-border: rgba(255, 255, 255, 0.075);
+  --color-chat-bubble-in-ink: #ECEEF2;
+  --color-chat-quote-bg: rgba(255, 255, 255, 0.055);
+  --color-chat-quote-out-bg: rgba(130, 210, 165, 0.09);
+  --color-chat-quote-bar: rgba(255, 255, 255, 0.24);
+  --color-chat-quote-out-bar: rgba(130, 210, 165, 0.42);
+  --color-chat-avatar: #282B32;
+  --color-chat-avatar-ink: #C2C7D0;
+  --color-chat-backdrop: rgba(0, 0, 0, 0.84);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.20);
+  --shadow-bubble: 0 1px 3px rgba(0, 0, 0, 0.20);
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.48);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root.theme-switching *, :root.theme-switching *::before, :root.theme-switching *::after {
+  transition: none !important;
+}

@@ -1,0 +1,21 @@
+[project]
+name = "wxarchive"
+version = "2.0.0"
+description = "面向 Windows 桌面端微信的本地数据归档与离线阅读工具"
+readme = "README.md"
+requires-python = ">=3.14"
+license = { file = "LICENSE" }
+dependencies = [
+    "Pillow>=12.0.0",
+]
+
+[project.optional-dependencies]
+build = [
+    "pyinstaller>=6.16.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/bytedo/wxarchive"
+Repository = "https://github.com/bytedo/wxarchive"
+Releases = "https://github.com/bytedo/wxarchive/releases"
+Issues = "https://github.com/bytedo/wxarchive/issues"

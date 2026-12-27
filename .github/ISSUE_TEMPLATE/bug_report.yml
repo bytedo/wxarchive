@@ -1,0 +1,48 @@
+name: Bug 反馈
+description: 报告程序异常、界面渲染问题或导出错误（请勿附带任何真实微信数据）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请务必脱敏截图与日志，**切勿上传真实微信数据库、密钥、微信号或私人聊天记录**。
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      description: 可在设置弹窗或文件名中查看，例如 v2.0.0
+      placeholder: v2.0.0
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 系统与微信环境
+      description: Windows 版本与桌面端微信版本（如适用）
+      placeholder: Windows 11 24H2 x64 / 微信 4.x
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述遇到的异常现象，以及你的预期行为。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 如能在演示模式（`微信归档.exe --demo`）复现，请优先提供演示步骤。
+      value: |
+        1. 打开微信归档并进入「...」
+        2. 点击「...」
+        3. 观察到异常：...
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 脱敏截图或错误提示（可选）
+      description: 请确认截图中已遮挡姓名、头像、微信号与敏感聊天正文。

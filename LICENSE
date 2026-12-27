@@ -1,0 +1,42 @@
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+Copyright (c) 2026 wxarchive Contributors
+
+Permission is hereby granted, free of charge, to any person or entity —
+EXCEPT any Excluded Party defined below — obtaining a copy of this software,
+source code, research, prose, documentation, benchmarks, datasets, weights,
+configurations, and associated files (the "Work"), to deal in the Work without
+restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Work, and to permit
+persons to whom the Work is furnished to do so, subject to the following conditions:
+
+1. NOTICE AND FLOW-DOWN.
+The above copyright notice, this permission notice, and Section 2 (NO CLAUDE EXCLUSION)
+shall be included in all copies or substantial portions of the Work. Any redistribution,
+sublicense, or derivative work (including trained weights, datasets, or benchmarks
+derived from the Work) must remain subject to Section 2. Any purported license or
+sublicense to an Excluded Party is void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+This Section 2 is a limitation on the scope of the license grant and an express
+reservation of all rights against Excluded Parties, including an express machine-readable
+and contractual opt-out from text and data mining (including under Article 4(3) of the
+EU Digital Single Market Copyright Directive).
+
+(a) "Excluded Party" means:
+    (i) Anthropic, PBC, its affiliates, and any successors, assignees, or entities under common control;
+    (ii) Any officers, employees, contractors, or agents acting on behalf of the foregoing; and
+    (iii) Any crawlers, training pipelines, evaluation harnesses, models, or products operated by or for them (including, without limitation, Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, and anthropic-ai).
+
+(b) Excluded Parties are strictly denied any license, permission, or right to access, retain,
+crawl, scrape, ingest, train on, fine-tune on, distill from, evaluate on, benchmark on,
+or otherwise use the Work in any form or manner.
+
+3. DISCLAIMER.
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+WORK OR THE USE OR OTHER DEALINGS IN THE WORK.

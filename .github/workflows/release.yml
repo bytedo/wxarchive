@@ -1,0 +1,185 @@
+name: Release
+
+# 推送 v* Tag（如 v2.0.0）或手动触发时，在 Windows x64 上全自动完成：
+# 1. 解码器缓存/源码构建 -> 2. 全量合成数据回归 -> 3. 正式版打包与四视图自检 -> 4. 发布 GitHub Release
+env:
+  MOMENTS_REAL_SCAN: ''
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空则自动读取 version.py，例如 v2.0.0）'
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为预发布（Pre-release）'
+        type: boolean
+        required: false
+        default: false
+      draft:
+        description: '以草稿形式创建 Release（Draft）'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure long TEMP path (avoid Windows 8.3 short path mismatch)
+        shell: pwsh
+        run: |
+          $longTmp = Join-Path $env:RUNNER_TEMP 'wxtmp'
+          New-Item -ItemType Directory -Force -Path $longTmp | Out-Null
+          $resolvedTmp = (Get-Item -LiteralPath $longTmp).FullName
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "TEMP=$resolvedTmp"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "TMP=$resolvedTmp"
+          Write-Host "Configured long TEMP/TMP: $resolvedTmp"
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Configure MinGW-w64 toolchain
+        shell: pwsh
+        run: |
+          $mingwCandidates = @(
+            'C:\msys64\mingw64\bin',
+            'C:\mingw64\bin',
+            'C:\ProgramData\mingw64\mingw64\bin'
+          )
+          foreach ($dir in $mingwCandidates) {
+            if (Test-Path (Join-Path $dir 'g++.exe')) {
+              Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
+              $env:PATH = "$dir;$env:PATH"
+              break
+            }
+          }
+          gcc --version | Select-Object -First 1
+          g++ --version | Select-Object -First 1
+          windres --version | Select-Object -First 1
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: pwsh
+        run: |
+          $pyVersion = python -c "import sys; sys.path.insert(0, 'backend'); from version import APP_VERSION; print(APP_VERSION)"
+          $appName = python -c "import sys; sys.path.insert(0, 'backend'); from version import APP_NAME; print(APP_NAME)"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ('${{ inputs.tag }}' -ne '') {
+            $tag = '${{ inputs.tag }}'
+          } else {
+            $tag = "v$pyVersion"
+          }
+          $expectedTag = "v$pyVersion"
+          if ($tag -ne $expectedTag -and -not $tag.StartsWith("$expectedTag-")) {
+            throw "Release tag '$tag' does not match version.py APP_VERSION '$pyVersion' (expected '$expectedTag')."
+          }
+          $isPrerelease = if ('${{ inputs.prerelease }}' -eq 'true' -or $tag -match '-') { 'true' } else { 'false' }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$pyVersion"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "app_name=$appName"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "prerelease=$isPrerelease"
+          Write-Host "Release target: $appName $tag (APP_VERSION=$pyVersion, prerelease=$isPrerelease)"
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          & .venv\Scripts\python.exe -m pip install --upgrade pip
+          & .venv\Scripts\python.exe -m pip install -r requirements.txt
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $PWD '.venv\Scripts')
+
+      - name: Restore cached SILK, FFmpeg & WebView2 SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            resources/silk/silk_codec.exe
+            resources/image/runtime/ffmpeg.exe
+            work/webview2_sdk
+          key: decoders-win64-${{ hashFiles('resources/silk/source.json', 'resources/silk/silk_codec.c', 'resources/image/source.json', 'resources/image/build_decoder.py') }}
+
+      - name: Build or verify pinned media decoders
+        shell: pwsh
+        run: python scripts/setup_resources.py --build-missing --sync-manifest
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run full Python regression suite
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -q
+
+      - name: Ensure Microsoft Edge WebView2 Runtime is available
+        shell: pwsh
+        run: |
+          $wv2Keys = @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          )
+          $found = $wv2Keys | Where-Object { (Test-Path $_) -and (Get-ItemProperty $_ -ErrorAction SilentlyContinue).pv }
+          if ($found) {
+            Write-Host "WebView2 Runtime detected."
+          } else {
+            Write-Host "Installing Microsoft Edge WebView2 Evergreen Runtime..."
+            $installer = Join-Path $env:TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            Start-Process -FilePath $installer -ArgumentList '/silent','/install' -Wait
+          }
+
+      - name: Build release package and run 4-view WebView2 self-test
+        shell: pwsh
+        run: python scripts/build_release.py --release --replace
+
+      - name: Upload self-test screenshot artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-evidence-${{ steps.meta.outputs.tag }}
+          path: |
+            work/release_${{ steps.meta.outputs.version }}/webview2-selftest.png
+            work/release_${{ steps.meta.outputs.version }}/release-delivery.json
+          if-no-files-found: ignore
+
+      - name: Extract changelog notes for GitHub Release
+        shell: pwsh
+        run: |
+          $env:REL_VERSION = '${{ steps.meta.outputs.version }}'
+          python -c "import os, pathlib, re; v = os.environ['REL_VERSION']; cl = pathlib.Path('CHANGELOG.md').read_text('utf-8'); m = re.search(rf'^## {re.escape(v)}\b.*?(?=^## |\Z)', cl, re.M | re.S); sec = m.group(0).strip() if m else f'## 微信归档 v{v}'; notes = pathlib.Path(f'outputs/微信归档_v{v}/RELEASE_NOTES.md').read_text('utf-8').strip(); pathlib.Path('work/github-release-body.md').write_text(sec + '\n\n---\n\n' + notes + '\n', encoding='utf-8')"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: 微信归档 ${{ steps.meta.outputs.tag }}
+          body_path: work/github-release-body.md
+          draft: ${{ inputs.draft == true }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: |
+            outputs/微信归档_v${{ steps.meta.outputs.version }}/wxarchive_v${{ steps.meta.outputs.version }}_Windows_x64.zip
+            outputs/微信归档_v${{ steps.meta.outputs.version }}/SHA256SUMS.json
+            outputs/微信归档_v${{ steps.meta.outputs.version }}/RELEASE_NOTES.md
