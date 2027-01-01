@@ -511,12 +511,27 @@ class MomentsBackendMixin:
             response = {**value.binding, "album_id": album_id, "ready": ready, "album": album, "job": None}
             if ready:
                 return response
-            self._require_idle()
             binding = self._binding
+            preview_rev = value.binding["preview_revision"]
+            # 同一相册正在准备时直接复用现有任务，避免双击或切页并发触发 busy
+            reused = self._active_reusable_job_locked(
+                kind="prepare_moments_album",
+                account_id=binding.account_id,
+                generation=binding.generation,
+                domain="moments",
+                predicate=lambda j: (
+                    (j.get("plan") or {}).get("preview_revision") == preview_rev
+                    and (j.get("plan") or {}).get("album_id") == album_id
+                ),
+            )
+            if reused is not None:
+                response["job"] = reused
+                return response
+            self._require_idle()
             plan = JobPlan(binding.account_id, binding.account_path, binding.pid, binding.generation,
                            "prepare_moments_album", "moments", selected_ids=(album_id,))
             response["job"] = self._launch(plan, lambda _plan, cancel: self._prepare_moments_album(value, album_id, cancel))
-            response["job"]["plan"].update(preview_revision=value.binding["preview_revision"], album_id=album_id)
+            response["job"]["plan"].update(preview_revision=preview_rev, album_id=album_id)
             return response
 
     def _pin_moments_source(self, value, cancel, installing=False):

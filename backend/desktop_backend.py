@@ -672,6 +672,20 @@ class DesktopBackend(ChatBackendMixin, MomentsBackendMixin):
                 result["preview_revision"] = self._moments_public_status_locked()["preview_revision"]
             return result
 
+    def _active_reusable_job_locked(self, *, kind, account_id, generation, domain=None, predicate=None):
+        """若当前正在执行同一只读准备任务且未被取消，返回可幂等复用的任务快照。"""
+        job = self._jobs.get(self._job_id)
+        if not job or job["state"] in FINAL_STATES or job.get("cancel_requested"):
+            return None
+        if (job.get("kind") != kind or job.get("account_id") != account_id
+                or job.get("source_generation") != generation):
+            return None
+        if domain is not None and job.get("domain") != domain:
+            return None
+        if predicate is not None and not predicate(job):
+            return None
+        return copy.deepcopy(job)
+
     def start_job(self, params):
         with self._lock:
             # The UI captures this ID when the action is issued. Check it
@@ -679,14 +693,20 @@ class DesktopBackend(ChatBackendMixin, MomentsBackendMixin):
             # account switch cannot bind itself to the newly selected source.
             account_id = self._captured_account_id(params)
             self._check_source_generation(params)
+            domain = params.get("domain", "moments")
+            action = params.get("action", "export")
+            if action == "read" and domain in DOMAIN_TITLES and self._binding is not None and account_id == self._binding.account_id:
+                reused = self._active_reusable_job_locked(
+                    kind="read", account_id=account_id, generation=self._binding.generation, domain=domain,
+                )
+                if reused is not None:
+                    return reused
             self._require_idle()
             if self._binding is None:
                 raise BackendError("not_connected", "请先连接所选账号。")
             binding = self._binding
             if account_id != binding.account_id:
                 raise BackendError("source_changed", "当前连接来源与所选账号不同，请重新连接后再操作。")
-            domain = params.get("domain", "moments")
-            action = params.get("action", "export")
             if domain not in DOMAIN_TITLES:
                 raise BackendError("invalid_domain", "当前只支持朋友圈、聊天记录和全部归档。")
             if action not in {"read", "export"}:

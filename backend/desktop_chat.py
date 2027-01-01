@@ -398,12 +398,22 @@ class ChatBackendMixin:
     def prepare_chat_cache(self, params):
         with self._lock:
             binding = self._chat_binding_locked(params)
-            self._require_idle()
             if "chat" not in self._active_domains(self._accounts[binding.account_id]):
                 _error("source_missing", "此账号没有聊天记录来源。")
             load_mode = params.get("load_mode", "eager")
             if not isinstance(load_mode, str) or load_mode not in {"eager", "on_demand"}:
                 _error("invalid_params", "请选择按需读取或兼容完整读取。")
+            # 同一账号同模式的缓存准备任务正在运行时直接幂等复用，避免并发切页触发 busy
+            reused = self._active_reusable_job_locked(
+                kind="prepare_cache",
+                account_id=binding.account_id,
+                generation=binding.generation,
+                domain="chat",
+                predicate=lambda j: (j.get("plan") or {}).get("load_mode") == load_mode,
+            )
+            if reused is not None:
+                return reused
+            self._require_idle()
             plan = ChatJobPlan(binding.account_id, binding.account_path, binding.pid,
                                binding.generation, "prepare_cache", load_mode=load_mode)
             return self._launch(plan, self._run_prepare_chat_cache)
@@ -564,13 +574,26 @@ class ChatBackendMixin:
             ready = conversation.get("records_ready", conversation.get("prepared", True))
             job = None
             if not ready:
-                self._require_idle()
                 binding = self._binding
-                plan = ChatJobPlan(binding.account_id, binding.account_path, binding.pid,
-                                   binding.generation, "prepare_conversation",
-                                   cache_revision=value.metadata["cache_revision"],
-                                   selected_ids=(conversation["id"],), load_mode="on_demand")
-                job = self._launch(plan, self._run_prepare_chat_conversation)
+                revision = value.metadata["cache_revision"]
+                # 正在准备同一会话时直接复用该运行中任务，避免重复点击或自动选中撞车报 busy
+                job = self._active_reusable_job_locked(
+                    kind="prepare_conversation",
+                    account_id=binding.account_id,
+                    generation=binding.generation,
+                    domain="chat",
+                    predicate=lambda j: (
+                        (j.get("plan") or {}).get("cache_revision") == revision
+                        and (j.get("plan") or {}).get("conversation_id") == conversation["id"]
+                    ),
+                )
+                if job is None:
+                    self._require_idle()
+                    plan = ChatJobPlan(binding.account_id, binding.account_path, binding.pid,
+                                       binding.generation, "prepare_conversation",
+                                       cache_revision=revision,
+                                       selected_ids=(conversation["id"],), load_mode="on_demand")
+                    job = self._launch(plan, self._run_prepare_chat_conversation)
             return {"account_id": value.metadata["account_id"],
                     "source_generation": value.metadata["source_generation"],
                     "cache_revision": value.metadata["cache_revision"],

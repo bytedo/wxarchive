@@ -308,6 +308,36 @@ class DesktopServerTests(unittest.TestCase):
         self.assertTrue(located["ok"])
         self.assertEqual(located["value"]["message_id"], searched["value"]["items"][0]["message_id"])
 
+        # 按日期定位至该日首条消息，并验证可在完整时间线上前后双向翻页（不锁死单日）
+        target_date = dates["value"]["items"][0]["date"]
+        date_loc = self.rpc("chat.locate", {
+            **binding, "cache_revision": cache_revision, "conversation_id": conv_id, "date": target_date,
+        })
+        self.assertTrue(date_loc["ok"])
+        self.assertTrue(date_loc["value"]["message_id"])
+        anchored_chat = self.rpc("chat.messages", {
+            **binding, "cache_revision": cache_revision, "conversation_id": conv_id,
+            "anchor_id": date_loc["value"]["message_id"], "direction": "forward", "limit": 2,
+        })
+        self.assertTrue(anchored_chat["ok"])
+        self.assertEqual(anchored_chat["value"]["items"][0]["message_id"], date_loc["value"]["message_id"])
+        self.assertIsNone(anchored_chat["value"]["date_from"])
+        self.assertIsNone(anchored_chat["value"]["date_to"])
+        if anchored_chat["value"]["next_cursor"]:
+            newer_page = self.rpc("chat.messages", {
+                **binding, "cache_revision": cache_revision, "conversation_id": conv_id,
+                "cursor": anchored_chat["value"]["next_cursor"], "direction": "forward", "limit": 5,
+            })
+            self.assertTrue(newer_page["ok"])
+            self.assertGreater(len(newer_page["value"]["items"]), 0)
+        if anchored_chat["value"]["previous_cursor"]:
+            older_page = self.rpc("chat.messages", {
+                **binding, "cache_revision": cache_revision, "conversation_id": conv_id,
+                "cursor": anchored_chat["value"]["previous_cursor"], "direction": "backward", "limit": 5,
+            })
+            self.assertTrue(older_page["ok"])
+            self.assertGreater(len(older_page["value"]["items"]), 0)
+
         export_dir = f"{self._temp.name}/demo-export"
         export_job = self.rpc("chat.export", {
             **binding,
@@ -672,6 +702,73 @@ class DesktopServerTests(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(resp.headers["Content-Type"], "image/png")
                 self.assertEqual(resp.read(), thumb_png)
+
+    def test_idempotent_read_prep_jobs_avoid_busy(self):
+        """验证相同只读准备任务（chat.prepare_conversation / chat.prepare_cache）并发发起时幂等复用不报 busy。"""
+        discovered = self.rpc("discover")["value"]
+        account_id = discovered["items"][0]["id"]
+        connected = self.rpc("connect", {"account_id": account_id})["value"]
+        self.assertEqual(self.wait_job(connected["id"])["state"], "succeeded")
+
+        status = self.rpc("status")["value"]
+        binding = {"account_id": status["account_id"], "source_generation": status["source_generation"]}
+
+        # 1. chat.prepare_cache 并发调用复用同一 job
+        first_cache = self.rpc("chat.prepare_cache", {**binding, "load_mode": "on_demand"})
+        self.assertTrue(first_cache["ok"])
+        second_cache = self.rpc("chat.prepare_cache", {**binding, "load_mode": "on_demand"})
+        self.assertTrue(second_cache["ok"])
+        self.assertEqual(first_cache["value"]["id"], second_cache["value"]["id"])
+        self.assertEqual(self.wait_job(first_cache["value"]["id"])["state"], "succeeded")
+
+        # 2. chat.prepare_conversation 同一会话并发调用复用同一 job，切换不同会话时取消旧任务后可无缝切换
+        cache_revision = self.rpc("chat.status", binding)["value"]["cache_revision"]
+        convs = self.rpc("chat.conversations", {
+            **binding, "cache_revision": cache_revision, "limit": 5,
+        })["value"]["items"]
+        self.assertGreaterEqual(len(convs), 2)
+
+        entered = threading.Event()
+        release = threading.Event()
+        original_run = self.server.backend._run_prepare_chat_conversation
+
+        def slow_prepare(plan, cancel):
+            entered.set()
+            release.wait(5)
+            return original_run(plan, cancel)
+
+        with patch.object(self.server.backend, "_run_prepare_chat_conversation", side_effect=slow_prepare):
+            p1 = self.rpc("chat.prepare_conversation", {
+                **binding, "cache_revision": cache_revision, "conversation_id": convs[0]["id"],
+            })
+            self.assertTrue(p1["ok"])
+            self.assertIsNotNone(p1["value"]["job"])
+            self.assertTrue(entered.wait(5))
+
+            # 同会话二次发起：直接复用原 job，不抛 busy
+            p1_dup = self.rpc("chat.prepare_conversation", {
+                **binding, "cache_revision": cache_revision, "conversation_id": convs[0]["id"],
+            })
+            self.assertTrue(p1_dup["ok"])
+            self.assertEqual(p1_dup["value"]["job"]["id"], p1["value"]["job"]["id"])
+
+            # 不同会话直接发起：按契约仍返回 busy（由前端抢占取消后无缝切换）
+            p2_busy = self.rpc("chat.prepare_conversation", {
+                **binding, "cache_revision": cache_revision, "conversation_id": convs[1]["id"],
+            })
+            self.assertFalse(p2_busy["ok"])
+            self.assertEqual(p2_busy["error"]["code"], "busy")
+
+            release.set()
+            self.assertEqual(self.wait_job(p1["value"]["job"]["id"])["state"], "succeeded")
+
+        # 3. 已准备完毕的会话再次调用直接 ready=True 且不启动任何 job
+        p1_again = self.rpc("chat.prepare_conversation", {
+            **binding, "cache_revision": cache_revision, "conversation_id": convs[0]["id"],
+        })
+        self.assertTrue(p1_again["ok"])
+        self.assertTrue(p1_again["value"]["ready"])
+        self.assertIsNone(p1_again["value"]["job"])
 
 
 if __name__ == "__main__":
