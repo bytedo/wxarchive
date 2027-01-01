@@ -1,6 +1,6 @@
 [package]
 name = "wxarchive"
-version = "2.1.0"
+version = "2.2.1"
 description = "wxarchive 可选 Tauri 2 桌面宿主"
 authors = ["wxarchive Contributors"]
 edition = "2021"

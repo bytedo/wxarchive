@@ -1,6 +1,6 @@
 {
   "name": "wxarchive-desktop",
-  "version": "2.1.0",
+  "version": "2.2.1",
   "private": true,
   "type": "module",
   "description": "wxarchive 桌面端（原生 WebView2 + React 19 + TypeScript）",

@@ -5,9 +5,9 @@
 """
 
 APP_NAME = "微信归档"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.1"
 # 当前前端热更包兼容的最低后端核心版本；仅改动前端 UI 时保持不变即可触发无重启秒级热更新
-MIN_BACKEND_VERSION = "2.1.0"
+MIN_BACKEND_VERSION = "2.2.1"
 GITHUB_REPO = "bytedo/wxarchive"
 GITHUB_BRANCH = "main"
 RELEASE_SLUG = "wxarchive"

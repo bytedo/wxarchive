@@ -120,7 +120,7 @@ export function SettingsDialog({
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)] tabular-nums">
-                <span>微信归档 v{updateStatus?.effective_version || appVersion || '2.1.0'}</span>
+                <span>微信归档 v{updateStatus?.effective_version || appVersion || '2.2.1'}</span>
                 {updateStatus?.hot_ui_active && (
                   <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
                     热更界面
