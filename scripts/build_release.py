@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -32,7 +33,12 @@ BACKEND_DIR = SOURCE_DIR / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from version import APP_NAME, APP_VERSION
+from version import (
+    APP_NAME,
+    APP_VERSION,
+    RELEASE_SLUG,
+    UI_HOT_PACKAGE_PREFIX,
+)
 
 
 DESKTOP_V2_DIR = SOURCE_DIR / "app"
@@ -46,9 +52,8 @@ DEFAULT_RELEASE_OUTPUT = SOURCE_DIR / "outputs" / f"{APP_NAME}_v{APP_VERSION}"
 DEFAULT_TAURI_OUTPUT = SOURCE_DIR / "outputs" / f"{APP_NAME}_v{APP_VERSION}_tauri"
 BACKEND_EXE_NAME = "MomentsBackendServer"
 APP_IDENTIFIER = "io.github.bytedo.wxarchive"
-RELEASE_SLUG = "wxarchive"
 
-# 并发后端核心业务模块白名单（41 个可达模块）
+# 并发后端核心业务模块白名单（42 个可达模块）
 SERVER_MODULES = (
     "_paths",
     "desktop_server",
@@ -56,6 +61,7 @@ SERVER_MODULES = (
     "desktop_backend",
     "desktop_chat",
     "desktop_moments",
+    "updater",
     "engine",
     "decrypt_service",
     "sns_snapshot",
@@ -179,6 +185,109 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+# Windows 10/11 原生系统自带 DLL 白名单（严禁导入 MinGW libwinpthread/libstdc++/libgcc 等外部运行库）
+ALLOWED_SYSTEM_DLLS = frozenset({
+    "kernel32.dll",
+    "user32.dll",
+    "gdi32.dll",
+    "advapi32.dll",
+    "shell32.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "shlwapi.dll",
+    "dwmapi.dll",
+    "comdlg32.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "msvcrt.dll",
+    "ucrtbase.dll",
+    "ws2_32.dll",
+    "ntdll.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "version.dll",
+    "winmm.dll",
+    "imm32.dll",
+    "comctl32.dll",
+    "uxtheme.dll",
+    "psapi.dll",
+    "iphlpapi.dll",
+    "userenv.dll",
+    "netapi32.dll",
+})
+
+
+def read_pe_imported_dlls(exe_path: Path) -> list[str]:
+    """使用纯 Python 解析 Windows PE32/PE64 可执行文件的导入 DLL 列表。"""
+    data = exe_path.read_bytes()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise RuntimeError(f"不是有效的 Windows PE 文件：{exe_path}")
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
+        raise RuntimeError(f"PE 头标识无效：{exe_path}")
+
+    coff_offset = pe_offset + 4
+    num_sections = struct.unpack_from("<H", data, coff_offset + 2)[0]
+    opt_size = struct.unpack_from("<H", data, coff_offset + 16)[0]
+    opt_offset = coff_offset + 20
+    magic = struct.unpack_from("<H", data, opt_offset)[0]
+    if magic == 0x20B:  # PE32+ (x64)
+        import_dir_rva, import_dir_size = struct.unpack_from("<II", data, opt_offset + 112 + 8)
+    elif magic == 0x10B:  # PE32
+        import_dir_rva, import_dir_size = struct.unpack_from("<II", data, opt_offset + 96 + 8)
+    else:
+        raise RuntimeError(f"不支持的 PE 架构魔数 0x{magic:x}：{exe_path}")
+
+    if import_dir_rva == 0 or import_dir_size == 0:
+        return []
+
+    sections_offset = opt_offset + opt_size
+    sections: list[tuple[int, int, int]] = []
+    for idx in range(num_sections):
+        sec = sections_offset + idx * 40
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, sec + 8)
+        sections.append((vaddr, max(vsize, raw_size), raw_ptr))
+
+    def rva_to_offset(rva: int) -> int | None:
+        for vaddr, span, raw_ptr in sections:
+            if vaddr <= rva < vaddr + span:
+                return raw_ptr + (rva - vaddr)
+        return None
+
+    desc_offset = rva_to_offset(import_dir_rva)
+    if desc_offset is None:
+        return []
+
+    dlls: list[str] = []
+    while desc_offset + 20 <= len(data):
+        orig_first_thunk, _ts, _fwd, name_rva, first_thunk = struct.unpack_from("<IIIII", data, desc_offset)
+        if orig_first_thunk == 0 and name_rva == 0 and first_thunk == 0:
+            break
+        name_off = rva_to_offset(name_rva)
+        if name_off is not None:
+            end = data.find(b"\x00", name_off)
+            if end > name_off:
+                dlls.append(data[name_off:end].decode("ascii", errors="replace"))
+        desc_offset += 20
+    return dlls
+
+
+def verify_pe_system_imports(exe_path: Path) -> list[str]:
+    """校验可执行文件仅依赖 Windows 系统内置 DLL，阻断 MinGW libwinpthread/libstdc++ 动态泄露。"""
+    dlls = read_pe_imported_dlls(exe_path)
+    disallowed = [
+        name for name in dlls
+        if name.lower() not in ALLOWED_SYSTEM_DLLS
+        and not name.lower().startswith(("api-ms-win-crt-", "api-ms-win-core-"))
+    ]
+    if disallowed:
+        raise RuntimeError(
+            f"{exe_path.name} 包含未允许的非系统 DLL 动态依赖：{', '.join(disallowed)}。"
+            f"请确保已完全静态链接 MinGW 运行库（完整导入列表：{', '.join(dlls)}）。"
+        )
+    return dlls
 
 
 def check_msvc_linker() -> bool:
@@ -578,18 +687,21 @@ def ensure_webview2_sdk() -> Path:
     return WEBVIEW2_SDK_DIR
 
 
-def _write_release_notes(output_dir: Path, unpacked_mb: float, zip_mb: float | None) -> None:
+def _write_release_notes(output_dir: Path, unpacked_mb: float, zip_mb: float | None, ui_zip_kb: float | None = None) -> None:
     """在正式发布目录生成简明使用说明与版本摘要。"""
-    zip_line = f"- 分发压缩包：`{RELEASE_SLUG}_v{APP_VERSION}_Windows_x64.zip`（{zip_mb:.2f} MB）\n" if zip_mb else ""
+    zip_line = f"- 完整便携包：`{RELEASE_SLUG}_v{APP_VERSION}_Windows_x64.zip`（{zip_mb:.2f} MB）\n" if zip_mb else ""
+    ui_line = f"- 前端热更包：`{UI_HOT_PACKAGE_PREFIX}{APP_VERSION}.zip`（{ui_zip_kb:.1f} KB，用于应用内无重启热更新）\n" if ui_zip_kb else ""
     text = (
         f"# {APP_NAME} v{APP_VERSION} 正式版\n\n"
         f"## 运行说明\n\n"
         f"- 环境要求：Windows 10 / 11 (x64)，内置 Microsoft Edge WebView2 运行时。\n"
         f"- 使用方式：解压后保留完整 `{APP_NAME}/` 目录，直接双击 `{APP_NAME}.exe` 启动。\n"
+        f"- 应用内更新：应用启动时自动通过仓库 `CHANGELOG.md` 检测新版本并提示更新内容，支持秒级前端热更新与完整包自动升级。\n"
         f"- 安全承诺：全部数据读取、解密、预览与导出均仅在本机完成，不上传任何个人数据。\n\n"
         f"## 本版体积\n\n"
         f"- 免安装目录：`{APP_NAME}/`（{unpacked_mb:.2f} MB，其中原生桌面宿主约 365 KB）\n"
         f"{zip_line}"
+        f"{ui_line}"
         f"- 完整性校验：详见同目录 `SHA256SUMS.json`\n"
     )
     (output_dir / "RELEASE_NOTES.md").write_text(text, encoding="utf-8")
@@ -625,14 +737,17 @@ def build_webview2_package(backend_exe: Path, output_dir: Path, *, replace: bool
             str(NATIVE_HOST_DIR / "main.cpp"), str(res_obj),
             f"-I{sdk_dir / 'include'}",
             "-o", str(raw_host_exe),
+            "-static", "-static-libgcc", "-static-libstdc++",
             "-lole32", "-loleaut32", "-lshell32", "-lshlwapi", "-ldwmapi", "-luuid", "-lcomdlg32",
-            "-static-libgcc", "-static-libstdc++", "-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic",
         ],
         check=False,
     )
     if r_cxx.returncode != 0 or not raw_host_exe.is_file():
         raise RuntimeError(f"g++ 编译原生 WebView2 宿主失败，退出码 {r_cxx.returncode}")
     shutil.move(str(raw_host_exe), str(host_exe))
+
+    host_imports = verify_pe_system_imports(host_exe)
+    print(f"[build_release] 原生宿主 PE 导入校验通过（仅系统 DLL）：{', '.join(host_imports)}", flush=True)
 
     shutil.copy2(sdk_dir / "x64" / "WebView2Loader.dll", app_dir / "WebView2Loader.dll")
     if (sdk_dir / "LICENSE.txt").is_file():
@@ -644,6 +759,13 @@ def build_webview2_package(backend_exe: Path, output_dir: Path, *, replace: bool
         if item.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
             raise RuntimeError(f"构建产物包含未允许的数据库文件：{item}")
     verify_bundled_resources(app_dir / "backend")
+    for bundled_exe in (
+        app_dir / "backend" / f"{BACKEND_EXE_NAME}.exe",
+        app_dir / "backend" / "_internal" / "resources" / "silk" / "silk_codec.exe",
+        app_dir / "backend" / "_internal" / "resources" / "image" / "runtime" / "ffmpeg.exe",
+    ):
+        if bundled_exe.is_file():
+            verify_pe_system_imports(bundled_exe)
 
     selftest_root = WORK_ROOT / "webview2_selftest"
     if selftest_root.exists():
@@ -651,7 +773,12 @@ def build_webview2_package(backend_exe: Path, output_dir: Path, *, replace: bool
     selftest_root.mkdir(parents=True, exist_ok=True)
     screenshot_path = WORK_ROOT / "webview2-selftest.png"
 
-    print(f"[build_release] 正在对 v{APP_VERSION} 正式包执行冻结态端到端自检：{host_exe} …", flush=True)
+    # 自检使用仅含 Windows 系统目录的纯净 PATH，彻底剥离 CI/开发机的 MinGW/MSYS2 目录以模拟纯净用户环境
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    clean_env = os.environ.copy()
+    clean_env["PATH"] = f"{sys_root}\\System32;{sys_root};{sys_root}\\System32\\Wbem"
+
+    print(f"[build_release] 正在对 v{APP_VERSION} 正式包执行纯净环境冻结态自检：{host_exe} …", flush=True)
     proc = subprocess.run(
         [
             str(host_exe),
@@ -665,6 +792,7 @@ def build_webview2_package(backend_exe: Path, output_dir: Path, *, replace: bool
             str(screenshot_path),
         ],
         cwd=str(app_dir),
+        env=clean_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -698,7 +826,9 @@ def build_webview2_package(backend_exe: Path, output_dir: Path, *, replace: bool
     shutil.move(str(app_dir), str(final_app_dir))
 
     zip_path: Path | None = None
+    ui_zip_path: Path | None = None
     checksums: dict[str, str] = {}
+    sizes: dict[str, int] = {}
     if make_zip:
         zip_path = output_dir / f"{RELEASE_SLUG}_v{APP_VERSION}_Windows_x64.zip"
         print(f"[build_release] 正在压缩正式分发 ZIP：{zip_path.name} …", flush=True)
@@ -707,6 +837,17 @@ def build_webview2_package(backend_exe: Path, output_dir: Path, *, replace: bool
                 if file_path.is_file():
                     archive.write(file_path, Path(APP_NAME) / file_path.relative_to(final_app_dir))
         checksums[zip_path.name] = sha256_file(zip_path)
+        sizes[zip_path.name] = zip_path.stat().st_size
+
+        ui_zip_path = output_dir / f"{UI_HOT_PACKAGE_PREFIX}{APP_VERSION}.zip"
+        dist_dir = final_app_dir / "dist"
+        print(f"[build_release] 正在压缩前端热更包：{ui_zip_path.name} …", flush=True)
+        with zipfile.ZipFile(ui_zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            for file_path in sorted(dist_dir.rglob("*")):
+                if file_path.is_file():
+                    archive.write(file_path, file_path.relative_to(dist_dir))
+        checksums[ui_zip_path.name] = sha256_file(ui_zip_path)
+        sizes[ui_zip_path.name] = ui_zip_path.stat().st_size
 
     checksums[f"{APP_NAME}/{APP_NAME}.exe"] = sha256_file(final_app_dir / f"{APP_NAME}.exe")
     checksums[f"{APP_NAME}/WebView2Loader.dll"] = sha256_file(final_app_dir / "WebView2Loader.dll")
@@ -714,14 +855,19 @@ def build_webview2_package(backend_exe: Path, output_dir: Path, *, replace: bool
         final_app_dir / "backend" / f"{BACKEND_EXE_NAME}.exe"
     )
     (output_dir / "SHA256SUMS.json").write_text(
-        json.dumps({"app_name": APP_NAME, "version": APP_VERSION, "files": checksums}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(
+            {"app_name": APP_NAME, "version": APP_VERSION, "files": checksums, "sizes": sizes},
+            ensure_ascii=False,
+            indent=2,
+        ) + "\n",
         encoding="utf-8",
     )
 
     unpacked_bytes = sum(p.stat().st_size for p in final_app_dir.rglob("*") if p.is_file())
     unpacked_mb = round(unpacked_bytes / 1048576, 2)
     zip_mb = round(zip_path.stat().st_size / 1048576, 2) if zip_path and zip_path.is_file() else None
-    _write_release_notes(output_dir, unpacked_mb, zip_mb)
+    ui_zip_kb = round(ui_zip_path.stat().st_size / 1024, 1) if ui_zip_path and ui_zip_path.is_file() else None
+    _write_release_notes(output_dir, unpacked_mb, zip_mb, ui_zip_kb)
 
     return {
         "ok": True,
@@ -730,9 +876,11 @@ def build_webview2_package(backend_exe: Path, output_dir: Path, *, replace: bool
         "output_dir": str(output_dir),
         "executable": str(final_app_dir / f"{APP_NAME}.exe"),
         "portable_zip": str(zip_path) if zip_path else None,
+        "ui_hot_zip": str(ui_zip_path) if ui_zip_path else None,
         "host_exe_kb": round((final_app_dir / f"{APP_NAME}.exe").stat().st_size / 1024, 1),
         "unpacked_mb": unpacked_mb,
         "zip_mb": zip_mb,
+        "ui_zip_kb": ui_zip_kb,
         "selftest": selftest_report,
     }
 

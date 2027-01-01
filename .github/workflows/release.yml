@@ -181,5 +181,6 @@ jobs:
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           files: |
             outputs/微信归档_v${{ steps.meta.outputs.version }}/wxarchive_v${{ steps.meta.outputs.version }}_Windows_x64.zip
+            outputs/微信归档_v${{ steps.meta.outputs.version }}/wxarchive_ui_v${{ steps.meta.outputs.version }}.zip
             outputs/微信归档_v${{ steps.meta.outputs.version }}/SHA256SUMS.json
             outputs/微信归档_v${{ steps.meta.outputs.version }}/RELEASE_NOTES.md
