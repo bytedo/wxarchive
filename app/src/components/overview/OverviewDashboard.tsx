@@ -14,23 +14,12 @@ import {
   MessageSquare,
   Users,
 } from 'lucide-react';
-import { buildBinaryMediaUrl, rpc } from '@/lib/api';
+import { buildBinaryMediaUrl } from '@/lib/api';
+import { readCache, type OverviewSnapshotCache } from '@/lib/readCache';
 import { cn } from '@/lib/utils';
 import { useArchiveStore } from '@/store/useArchiveStore';
-import type { ArchiveItem, BackendStatus, ChatConversation, Job, MomentsMonthsPage } from '@/types/archive';
 import { SlidingNumber } from '@/components/motion/SlidingNumber';
 import { ArchiveAvatar } from '@/components/ui/ArchiveAvatar';
-
-interface OverviewSnapshot {
-  momentsAlbums: ArchiveItem[];
-  momentsTotal: number;
-  momentsRevision: string;
-  chatConversations: ChatConversation[];
-  chatTotal: number;
-  chatRevision: string;
-  featuredAlbum: ArchiveItem | null;
-  featuredMonths: MomentsMonthsPage | null;
-}
 
 /** 克制极简平面统计卡片（无光标发光与过度浮雕阴影）。 */
 function SpotlightCard({
@@ -60,131 +49,29 @@ export function OverviewDashboard({
   onJumpToMonth: (albumId: string, month: string) => void;
 }) {
   const status = useArchiveStore(s => s.status);
-  const [loading, setLoading] = useState(true);
-  const [data, setData] = useState<OverviewSnapshot | null>(null);
+  const loadOverviewSnapshot = useArchiveStore(s => s.loadOverviewSnapshot);
+  const [loading, setLoading] = useState(() => !readCache.overview);
+  const [data, setData] = useState<OverviewSnapshotCache | null>(() => readCache.overview);
 
   useEffect(() => {
     if (!status?.connected) return;
     let alive = true;
-    const binding = { account_id: status.account_id, source_generation: status.source_generation };
-
-    async function waitBrief(job: Job | null | undefined) {
-      if (!job) return;
-      const deadline = Date.now() + 20000;
-      while (alive && Date.now() < deadline) {
-        const latest = await rpc<Job>('get_job', { job_id: job.id });
-        if (['succeeded', 'partial', 'failed', 'cancelled'].includes(latest.state)) return;
-        await new Promise(r => setTimeout(r, 150));
-      }
-    }
-
-    async function loadOverview() {
+    // 命中全局概览缓存则瞬时渲染，彻底避免切换概览页时重复读取与任务抢占冲突
+    if (readCache.overview) {
+      setData(readCache.overview);
+      setLoading(false);
+    } else {
       setLoading(true);
-      try {
-        // 若此前切页已触发后台任务，先等待其结束再读取，避免并发重复启动触发 busy
-        const runningJob = useArchiveStore.getState().activeJob;
-        if (runningJob) {
-          await waitBrief(runningJob);
-        }
-        if (!alive) return;
-
-        // 并行准备朋友圈与聊天统计摘要
-        const [momentsListRes, chatStatusRes] = await Promise.all([
-          rpc<{ items: ArchiveItem[]; total: number; loaded: boolean; preview_revision?: string | null }>('list', {
-            ...binding,
-            domain: 'moments',
-            offset: 0,
-            limit: 100,
-          }),
-          rpc<BackendStatus['chat_cache']>('chat.status', binding),
-        ]);
-
-        let momentsItems = momentsListRes.items;
-        let momentsTotal = momentsListRes.total;
-        let momentsRevision = momentsListRes.preview_revision || '';
-
-        if (!momentsListRes.loaded) {
-          const job = await rpc<Job>('start_job', { ...binding, domain: 'moments', action: 'read' });
-          await waitBrief(job);
-          const refreshed = await rpc<{ items: ArchiveItem[]; total: number; preview_revision?: string | null }>('list', {
-            ...binding,
-            domain: 'moments',
-            offset: 0,
-            limit: 100,
-          });
-          momentsItems = refreshed.items;
-          momentsTotal = refreshed.total;
-          momentsRevision = refreshed.preview_revision || '';
-        }
-
-        let chatRevision = chatStatusRes.cache_revision || '';
-        if (!chatStatusRes.ready || !chatRevision) {
-          const job = await rpc<Job>('chat.prepare_cache', { ...binding, load_mode: 'on_demand' });
-          await waitBrief(job);
-          const refreshedStatus = await rpc<BackendStatus['chat_cache']>('chat.status', binding);
-          chatRevision = refreshedStatus.cache_revision || '';
-        }
-
-        let chatConversations: ChatConversation[] = [];
-        let chatTotal = 0;
-        if (chatRevision) {
-          const convPage = await rpc<{ items: ChatConversation[]; total: number }>('chat.conversations', {
-            ...binding,
-            cache_revision: chatRevision,
-            order: 'count',
-            offset: 0,
-            limit: 100,
-          });
-          chatConversations = convPage.items;
-          chatTotal = convPage.total;
-        }
-
-        // 选取动态最多的一本相册展示月度活跃柱状图
-        const sortedAlbums = [...momentsItems].sort((a, b) => (b.counts?.posts ?? 0) - (a.counts?.posts ?? 0));
-        const featuredAlbum = sortedAlbums[0] || null;
-        let featuredMonths: MomentsMonthsPage | null = null;
-        if (featuredAlbum && momentsRevision) {
-          try {
-            const prep = await rpc<{ preview_revision: string; job: Job | null }>('moments.prepare_album', {
-              ...binding,
-              album_id: featuredAlbum.id,
-            });
-            await waitBrief(prep.job);
-            const rev = prep.preview_revision || momentsRevision;
-            featuredMonths = await rpc<MomentsMonthsPage>('moments.months', {
-              ...binding,
-              preview_revision: rev,
-              album_id: featuredAlbum.id,
-            });
-            momentsRevision = rev;
-          } catch {
-            // 月度统计非阻断项
-          }
-        }
-
-        if (!alive) return;
-        setData({
-          momentsAlbums: sortedAlbums,
-          momentsTotal,
-          momentsRevision,
-          chatConversations,
-          chatTotal,
-          chatRevision,
-          featuredAlbum,
-          featuredMonths,
-        });
-      } catch {
-        // 切页并发或取消导致的读取中断静默收尾，不向全局抛出未捕获拒绝
-      } finally {
-        if (alive) setLoading(false);
-      }
     }
-
-    void loadOverview();
+    void loadOverviewSnapshot(false).then(snapshot => {
+      if (!alive) return;
+      if (snapshot) setData(snapshot);
+      setLoading(false);
+    });
     return () => {
       alive = false;
     };
-  }, [status?.connected, status?.account_id, status?.source_generation]);
+  }, [status?.connected, status?.account_id, status?.source_generation, loadOverviewSnapshot]);
 
   if (!status?.connected) return null;
 

@@ -64,6 +64,23 @@ export function formatClock(timestamp: number | null | undefined): string {
   }).format(date);
 }
 
+/** 按 UTC+08 输出 YYYY-MM-DD 日期字符串（与后端日历分区保持一致）。 */
+export function formatIsoDate(timestamp: number | null | undefined): string {
+  if (!timestamp || timestamp <= 0) return '';
+  const date = new Date(timestamp * 1000);
+  if (Number.isNaN(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const year = parts.find(p => p.type === 'year')?.value;
+  const month = parts.find(p => p.type === 'month')?.value;
+  const day = parts.find(p => p.type === 'day')?.value;
+  return year && month && day ? `${year}-${month}-${day}` : '';
+}
+
 /** 提取头像降级单字。 */
 export function avatarInitial(title: string | undefined): string {
   const clean = (title || '').replace(/^演示\s*·\s*/, '').trim();

@@ -4,12 +4,13 @@
  * - 集成苹果风交互式日历（ChatCalendarPopover）与定位上下文「返回先前位置」撤回条；
  * - 气泡 Hover 极简微操作栏（一键复制、长消息分段展开、图片/文件/语音系统打开原文件）。
  */
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDown,
   ArrowLeft,
+  Calendar,
   Check,
   ChevronRight,
   Copy,
@@ -25,12 +26,13 @@ import {
   MessageSquare,
   Phone,
   Search,
+  UserCheck,
   Video,
   Volume2,
   X,
 } from 'lucide-react';
 import { buildBinaryMediaUrl, openExternalUrl } from '@/lib/api';
-import { cn, formatClock, formatDayHeading } from '@/lib/utils';
+import { cn, formatClock, formatDayHeading, formatIsoDate } from '@/lib/utils';
 import { useArchiveStore } from '@/store/useArchiveStore';
 import type { ChatMessage } from '@/types/archive';
 import { MediaImage } from '@/components/motion/MediaImage';
@@ -39,6 +41,7 @@ import { ArchiveAvatar } from '@/components/ui/ArchiveAvatar';
 import { HighlightText } from '@/components/ui/HighlightText';
 import { ChatCalendarPopover } from './ChatCalendarPopover';
 import { ChatInfoPopover } from './ChatInfoPopover';
+import { ChatSelfPickerPopover } from './ChatSelfPickerPopover';
 import { ForwardMessageDialog, type ForwardChildItem, type ForwardLayer } from './ForwardMessageDialog';
 
 function ChatSkeleton() {
@@ -318,6 +321,8 @@ export function ChatFeed({
   const messages = useArchiveStore(s => s.messages);
   const total = useArchiveStore(s => s.messageTotal);
   const loading = useArchiveStore(s => s.messagesLoading);
+  const loadingOlder = useArchiveStore(s => s.messagesLoadingOlder);
+  const loadingNewer = useArchiveStore(s => s.messagesLoadingNewer);
   const prevCursor = useArchiveStore(s => s.messagesPrevCursor);
   const nextCursor = useArchiveStore(s => s.messagesNextCursor);
   const cacheRevision = useArchiveStore(s => s.chatRevision);
@@ -326,18 +331,37 @@ export function ChatFeed({
   const dateTo = useArchiveStore(s => s.chatDateTo);
   const returnStack = useArchiveStore(s => s.chatReturnStack);
   const scrollPolicy = useArchiveStore(s => s.chatScrollPolicy);
+  const selfSenderByAccount = useArchiveStore(s => s.selfSenderByAccount);
 
   const applyFilters = useArchiveStore(s => s.applyChatFilters);
+  const jumpToLatest = useArchiveStore(s => s.jumpToChatLatest);
   const loadOlder = useArchiveStore(s => s.loadOlderMessages);
   const loadNewer = useArchiveStore(s => s.loadNewerMessages);
   const locateChatMessage = useArchiveStore(s => s.locateChatMessage);
   const returnToPrevious = useArchiveStore(s => s.returnToPreviousChatPosition);
+  const rememberChatScrollTop = useArchiveStore(s => s.rememberChatScrollTop);
+  const setChatSelfSender = useArchiveStore(s => s.setChatSelfSender);
   const expandChatRecord = useArchiveStore(s => s.expandChatRecord);
   const openChatMediaFile = useArchiveStore(s => s.openChatMediaFile);
   const showToast = useArchiveStore(s => s.showToast);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const suppressAutoLoadUntilRef = useRef(0);
+  const lastHandledScrollSeqRef = useRef(0);
+  const loadingOlderLockRef = useRef(false);
+  const loadingNewerLockRef = useRef(false);
+  const hideFloatingDateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const floatingDateHoveredRef = useRef(false);
+  const prependAnchorRef = useRef<{
+    anchorId: string;
+    prevCount: number;
+    prevTopInContainer: number;
+    prevScrollTop: number;
+    prevScrollHeight: number;
+  } | null>(null);
+
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [draftQuery, setDraftQuery] = useState('');
   const [draftFrom, setDraftFrom] = useState('');
@@ -346,7 +370,9 @@ export function ChatFeed({
   const [expandedMap, setExpandedMap] = useState<Record<string, string>>({});
   const [expandingId, setExpandingId] = useState<string | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
-  const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [scrolledAwayFromBottom, setScrolledAwayFromBottom] = useState(false);
+  const [visibleDay, setVisibleDay] = useState<{ iso: string; label: string } | null>(null);
+  const [showFloatingDate, setShowFloatingDate] = useState(false);
   const [forwardLayer, setForwardLayer] = useState<ForwardLayer | null>(null);
 
   useEffect(() => {
@@ -367,7 +393,16 @@ export function ChatFeed({
 
   useEffect(() => {
     setExpandedMap({});
+    setVisibleDay(null);
+    setShowFloatingDate(false);
+    setScrolledAwayFromBottom(false);
   }, [conversation?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (hideFloatingDateTimerRef.current) clearTimeout(hideFloatingDateTimerRef.current);
+    };
+  }, []);
 
   const virtualizer = useVirtualizer({
     count: messages.length,
@@ -377,37 +412,162 @@ export function ChatFeed({
     getItemKey: index => messages[index]?.message_id || index,
   });
 
-  // 响应滚动策略：打开会话自动置底，查找置顶，定位上下文平滑滚动并高亮闪烁
+  // 向上加载历史消息完成后，在浏览器绘制前同步补偿 scrollTop 并按锚点 DOM 二次微校，消除跳屏
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const el = scrollRef.current;
+    if (!anchor || !el || messages.length <= anchor.prevCount) return;
+    prependAnchorRef.current = null;
+    const delta = el.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      el.scrollTop = anchor.prevScrollTop + delta;
+    }
+    requestAnimationFrame(() => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(anchor.anchorId)
+        : anchor.anchorId.replace(/["\\]/g, '\\$&');
+      const rowEl = container.querySelector<HTMLElement>(`[data-msg-id="${escaped}"]`);
+      if (!rowEl) return;
+      const currentTopInContainer = rowEl.getBoundingClientRect().top - container.getBoundingClientRect().top;
+      const drift = currentTopInContainer - anchor.prevTopInContainer;
+      if (Math.abs(drift) > 1 && Math.abs(drift) < 2000) {
+        container.scrollTop += drift;
+      }
+    });
+  }, [messages]);
+
+  // 响应滚动策略：每个 scrollPolicy.seq 仅消费一次，避免上下无限滚动加载新消息时把视口重新拽回旧锚点
   useEffect(() => {
-    if (!messages.length || !scrollPolicy.seq) return;
+    if (!messages.length || !scrollPolicy.seq || scrollPolicy.seq === lastHandledScrollSeqRef.current) return;
+    lastHandledScrollSeqRef.current = scrollPolicy.seq;
+    // 程序化跳转期间设置短暂冷却期，避免未稳定时连环触发顶部/底部自动加载
+    suppressAutoLoadUntilRef.current = performance.now() + 380;
     const frame = requestAnimationFrame(() => {
-      if (scrollPolicy.mode === 'bottom') {
+      if (scrollPolicy.mode === 'restore-scroll' && typeof scrollPolicy.scrollTop === 'number') {
+        const el = scrollRef.current;
+        if (el) {
+          el.scrollTop = scrollPolicy.scrollTop;
+          const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+          setScrolledAwayFromBottom(dist > 360);
+        }
+      } else if (scrollPolicy.mode === 'bottom') {
         virtualizer.scrollToIndex(messages.length - 1, { align: 'end' });
+        setScrolledAwayFromBottom(false);
       } else if (scrollPolicy.mode === 'top') {
         virtualizer.scrollToIndex(0, { align: 'start' });
-      } else if (scrollPolicy.mode === 'highlight' && scrollPolicy.targetId) {
+      } else if ((scrollPolicy.mode === 'highlight' || scrollPolicy.mode === 'anchor-top') && scrollPolicy.targetId) {
         const idx = messages.findIndex(m => m.message_id === scrollPolicy.targetId);
         if (idx >= 0) {
-          virtualizer.scrollToIndex(idx, { align: 'center' });
+          const targetMsg = messages[idx];
+          const iso = formatIsoDate(targetMsg?.record?.time);
+          if (iso) setVisibleDay({ iso, label: formatDayHeading(targetMsg.record.time) });
+          virtualizer.scrollToIndex(idx, {
+            align: scrollPolicy.mode === 'anchor-top' ? 'start' : 'center',
+          });
+          // 日期定位后向上留出少量呼吸边距，让上方的日期分隔条自然进入视野
+          if (scrollPolicy.mode === 'anchor-top') {
+            requestAnimationFrame(() => {
+              const el = scrollRef.current;
+              if (el && el.scrollTop > 16) {
+                el.scrollTop = Math.max(0, el.scrollTop - 16);
+              }
+            });
+          }
           setHighlightId(scrollPolicy.targetId);
-          setTimeout(() => setHighlightId(cur => (cur === scrollPolicy.targetId ? null : cur)), 1800);
+          setTimeout(() => setHighlightId(cur => (cur === scrollPolicy.targetId ? null : cur)), 2200);
         }
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [scrollPolicy.seq, scrollPolicy.mode, scrollPolicy.targetId, messages.length, virtualizer]);
+  }, [scrollPolicy.seq, scrollPolicy.mode, scrollPolicy.targetId, scrollPolicy.scrollTop, messages, virtualizer]);
 
-  async function handleLoadOlder() {
+  const handleLoadOlder = useCallback(async () => {
     const el = scrollRef.current;
-    const prevHeight = el?.scrollHeight || 0;
-    const prevTop = el?.scrollTop || 0;
-    const added = await loadOlder();
-    if (added > 0 && el) {
-      requestAnimationFrame(() => {
-        el.scrollTop = prevTop + Math.max(0, el.scrollHeight - prevHeight);
-      });
+    if (!el || loading || loadingOlder || loadingOlderLockRef.current || !prevCursor) return;
+    loadingOlderLockRef.current = true;
+    try {
+      const virtualItems = virtualizer.getVirtualItems();
+      const firstVisible = virtualItems.find(item => item.end > el.scrollTop) || virtualItems[0];
+      const anchorMsg = firstVisible ? messages[firstVisible.index] : null;
+      let prevTopInContainer = 0;
+      if (anchorMsg) {
+        const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(anchorMsg.message_id)
+          : anchorMsg.message_id.replace(/["\\]/g, '\\$&');
+        const rowEl = el.querySelector<HTMLElement>(`[data-msg-id="${escaped}"]`);
+        if (rowEl) {
+          prevTopInContainer = rowEl.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        }
+      }
+      // 在请求前即写入锚点快照，确保 Zustand 同步触发渲染时 useLayoutEffect 必然命中补偿
+      prependAnchorRef.current = anchorMsg
+        ? {
+            anchorId: anchorMsg.message_id,
+            prevCount: messages.length,
+            prevTopInContainer,
+            prevScrollTop: el.scrollTop,
+            prevScrollHeight: el.scrollHeight,
+          }
+        : null;
+      const added = await loadOlder();
+      if (added <= 0) {
+        prependAnchorRef.current = null;
+      }
+    } finally {
+      loadingOlderLockRef.current = false;
+      suppressAutoLoadUntilRef.current = Math.max(suppressAutoLoadUntilRef.current, performance.now() + 240);
     }
-  }
+  }, [loading, loadingOlder, prevCursor, virtualizer, messages, loadOlder]);
+
+  const handleLoadNewer = useCallback(async () => {
+    if (loading || loadingNewer || loadingNewerLockRef.current || !nextCursor) return;
+    loadingNewerLockRef.current = true;
+    try {
+      await loadNewer();
+    } finally {
+      loadingNewerLockRef.current = false;
+      suppressAutoLoadUntilRef.current = Math.max(suppressAutoLoadUntilRef.current, performance.now() + 240);
+    }
+  }, [loading, loadingNewer, nextCursor, loadNewer]);
+
+  const scheduleHideFloatingDate = useCallback(() => {
+    if (hideFloatingDateTimerRef.current) clearTimeout(hideFloatingDateTimerRef.current);
+    hideFloatingDateTimerRef.current = setTimeout(() => {
+      if (!floatingDateHoveredRef.current) setShowFloatingDate(false);
+    }, 1400);
+  }, []);
+
+  const handleFeedScroll = useCallback((el: HTMLDivElement) => {
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setScrolledAwayFromBottom(distanceFromBottom > 360);
+    if (conversation?.id) {
+      rememberChatScrollTop(conversation.id, el.scrollTop);
+    }
+
+    // 实时同步视口顶部可见消息的日期，驱动微信风格悬浮日期胶囊与日历联动
+    const virtualItems = virtualizer.getVirtualItems();
+    const firstVisible = virtualItems.find(item => item.end > el.scrollTop + 28) || virtualItems[0];
+    const topMsg = firstVisible ? messages[firstVisible.index] : null;
+    if (topMsg?.record?.time) {
+      const iso = formatIsoDate(topMsg.record.time);
+      const label = formatDayHeading(topMsg.record.time);
+      if (iso) {
+        setVisibleDay(prev => (prev?.iso === iso ? prev : { iso, label }));
+        setShowFloatingDate(true);
+        scheduleHideFloatingDate();
+      }
+    }
+
+    // 双向无缝自动加载：滚至接近顶部加载更早记录，滚至接近底部加载后续记录
+    if (performance.now() < suppressAutoLoadUntilRef.current) return;
+    if (el.scrollTop < 260 && prevCursor && !loading && !loadingOlder) {
+      void handleLoadOlder();
+    } else if (distanceFromBottom < 320 && nextCursor && !loading && !loadingNewer) {
+      void handleLoadNewer();
+    }
+  }, [conversation?.id, rememberChatScrollTop, virtualizer, messages, scheduleHideFloatingDate, prevCursor, nextCursor, loading, loadingOlder, loadingNewer, handleLoadOlder, handleLoadNewer]);
 
   async function copyMessageText(message: ChatMessage) {
     const text = expandedMap[message.message_id]
@@ -439,7 +599,17 @@ export function ChatFeed({
   const hasFilters = !!(query || dateFrom || dateTo);
   const accountId = status?.account_id || '';
   const generation = status?.source_generation || 0;
+  const selfUsername = accountId ? selfSenderByAccount[accountId] || '' : '';
   const topReturn = returnStack.at(-1);
+
+  /** 判断消息是否应以「本人」身份靠右展示（用户显式指定本人优先，未指定时沿用后端方向） */
+  const isOutgoingMessage = (item: ChatMessage | null | undefined): boolean => {
+    if (!item || !item.record || item.direction === 'system') return false;
+    if (selfUsername) {
+      return Boolean(item.record.sender_username && item.record.sender_username === selfUsername);
+    }
+    return item.direction === 'outgoing';
+  };
 
   return (
     <div className="relative flex h-full flex-col bg-[var(--bg-canvas)]">
@@ -462,7 +632,11 @@ export function ChatFeed({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <ChatCalendarPopover />
+          <ChatCalendarPopover
+            currentDate={visibleDay?.iso}
+            open={calendarOpen}
+            onOpenChange={setCalendarOpen}
+          />
 
           <button
             type="button"
@@ -478,6 +652,8 @@ export function ChatFeed({
             <Search className="h-3.5 w-3.5" />
             <span>查找</span>
           </button>
+
+          <ChatSelfPickerPopover />
 
           <ChatInfoPopover />
 
@@ -588,28 +764,59 @@ export function ChatFeed({
       </AnimatePresence>
 
       {/* 虚拟滚动消息流 */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {/* 微信风格吸顶浮动日期胶囊（滚动时浮现当前阅读日期，点击直接呼出日历跳转） */}
+        <AnimatePresence>
+          {showFloatingDate && visibleDay && messages.length > 0 && (
+            <motion.button
+              type="button"
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18 }}
+              onMouseEnter={() => {
+                floatingDateHoveredRef.current = true;
+                if (hideFloatingDateTimerRef.current) clearTimeout(hideFloatingDateTimerRef.current);
+              }}
+              onMouseLeave={() => {
+                floatingDateHoveredRef.current = false;
+                scheduleHideFloatingDate();
+              }}
+              onClick={() => setCalendarOpen(true)}
+              title="点击选择日期快速跳转"
+              className="apple-glass absolute top-3 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] px-3.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-soft)] hover:text-[var(--text-primary)] transition-colors cursor-pointer tabular-nums"
+            >
+              <Calendar className="h-3 w-3 text-[var(--accent)]" />
+              <span>{visibleDay.label}</span>
+            </motion.button>
+          )}
+        </AnimatePresence>
+
       <div
         ref={scrollRef}
-        onScroll={e => {
-          const el = e.currentTarget;
-          setShowJumpBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 360);
-        }}
+        onScroll={e => handleFeedScroll(e.currentTarget)}
         className="flex-1 overflow-y-auto px-6"
       >
         <div className="mx-auto max-w-[780px] py-4">
-          {prevCursor && (
+          {prevCursor ? (
             <div className="mb-4 flex justify-center">
               <button
                 type="button"
-                disabled={loading}
+                disabled={loading || loadingOlder}
                 onClick={() => void handleLoadOlder()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-4 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-4 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
-                {loading && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>加载更早消息</span>
+                {loadingOlder && <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />}
+                <span>{loadingOlder ? '正在加载更早消息…' : '向上滚动或点击加载更早消息'}</span>
               </button>
             </div>
-          )}
+          ) : messages.length > 0 && !loading ? (
+            <div className="mb-4 flex justify-center">
+              <span className="text-[11.5px] text-[var(--text-tertiary)]/75">
+                — 已到最早的聊天记录 —
+              </span>
+            </div>
+          ) : null}
 
           {messages.length === 0 ? (
             loading ? (
@@ -638,14 +845,17 @@ export function ChatFeed({
                 const prev = vRow.index > 0 ? messages[vRow.index - 1] : null;
                 const day = formatDayHeading(msg.record.time);
                 const showDay = !prev || !prev.record || formatDayHeading(prev.record.time) !== day;
-                const isOutgoing = msg.direction === 'outgoing';
                 const isSystem = msg.direction === 'system';
-                // iMessage 级连续消息聚合：同发送者且间隔小于 5 分钟且不跨日时合并头像与标题
+                const isOutgoing = isOutgoingMessage(msg);
+                const prevIsSystem = prev?.direction === 'system';
+                const prevIsOutgoing = isOutgoingMessage(prev);
+                // iMessage 级连续消息聚合：同发送者且同侧且间隔小于 5 分钟且不跨日时合并头像与标题
                 const groupedWithPrev = !isSystem
                   && !showDay
                   && !!prev
                   && !!prev.record
-                  && prev.direction === msg.direction
+                  && !prevIsSystem
+                  && prevIsOutgoing === isOutgoing
                   && prev.record.sender_username === msg.record.sender_username
                   && Math.abs((msg.record.time || 0) - (prev.record.time || 0)) < 300;
                 const isHighlighted = highlightId === msg.message_id;
@@ -667,6 +877,7 @@ export function ChatFeed({
                   <div
                     key={vRow.key}
                     data-index={vRow.index}
+                    data-msg-id={msg.message_id}
                     ref={virtualizer.measureElement}
                     style={{
                       position: 'absolute',
@@ -741,6 +952,18 @@ export function ChatFeed({
                                     <FolderOpen className="h-3 w-3" />
                                   </button>
                                 )}
+                                {!isOutgoing && msg.record.sender_username && (
+                                  <button
+                                    type="button"
+                                    title={`将「${msg.sender_display_name}」设为本人（靠右展示）`}
+                                    onClick={() =>
+                                      setChatSelfSender(msg.record.sender_username, msg.sender_display_name)
+                                    }
+                                    className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)] cursor-pointer"
+                                  >
+                                    <UserCheck className="h-3 w-3" />
+                                  </button>
+                                )}
                               </div>
                             </div>
                           )}
@@ -801,6 +1024,18 @@ export function ChatFeed({
                                     <FolderOpen className="h-3 w-3" />
                                   </button>
                                 )}
+                                {!isOutgoing && msg.record.sender_username && (
+                                  <button
+                                    type="button"
+                                    title={`将「${msg.sender_display_name}」设为本人（靠右展示）`}
+                                    onClick={() =>
+                                      setChatSelfSender(msg.record.sender_username, msg.sender_display_name)
+                                    }
+                                    className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)] cursor-pointer"
+                                  >
+                                    <UserCheck className="h-3 w-3" />
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
@@ -827,33 +1062,38 @@ export function ChatFeed({
             <div className="mt-4 flex justify-center">
               <button
                 type="button"
-                disabled={loading}
-                onClick={() => void loadNewer()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-4 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                disabled={loading || loadingNewer}
+                onClick={() => void handleLoadNewer()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-4 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
-                {loading && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>加载后续消息</span>
+                {loadingNewer && <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />}
+                <span>{loadingNewer ? '正在加载后续消息…' : '向下滚动或点击加载后续消息'}</span>
               </button>
             </div>
           )}
         </div>
       </div>
+      </div>
 
-      {/* 右下角磨砂「回到底部最新消息」悬浮按钮 */}
+      {/* 右下角微信风「回到最新」悬浮按钮：处于历史日期窗口时常显胶囊一键回最新，在最新页离开底部时显示圆形回底 */}
       <AnimatePresence>
-        {showJumpBottom && messages.length > 0 && (
+        {(nextCursor || scrolledAwayFromBottom) && messages.length > 0 && (
           <motion.button
             type="button"
-            aria-label="回到底部最新消息"
-            title="回到底部最新消息"
-            initial={{ opacity: 0, scale: 0.88, y: 10 }}
+            aria-label={nextCursor ? '回到最新消息' : '回到底部最新消息'}
+            title={nextCursor ? '回到最新消息' : '回到底部最新消息'}
+            initial={{ opacity: 0, scale: 0.9, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.9, y: 8 }}
+            exit={{ opacity: 0, scale: 0.92, y: 8 }}
             transition={{ type: 'spring', stiffness: 460, damping: 32 }}
-            onClick={() => virtualizer.scrollToIndex(messages.length - 1, { align: 'end' })}
-            className="apple-glass absolute right-6 bottom-6 z-20 flex h-10 w-10 items-center justify-center rounded-full border border-[var(--border-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-float)] hover:scale-105 transition-transform cursor-pointer"
+            onClick={() => void jumpToLatest()}
+            className={cn(
+              'apple-glass absolute right-6 bottom-6 z-20 flex items-center justify-center border border-[var(--border-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-float)] hover:scale-[1.03] transition-transform cursor-pointer',
+              nextCursor ? 'h-9 gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium text-[var(--accent)]' : 'h-10 w-10 rounded-full',
+            )}
           >
             <ArrowDown className="h-4 w-4" />
+            {nextCursor && <span>回到最新</span>}
           </motion.button>
         )}
       </AnimatePresence>

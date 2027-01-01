@@ -5,9 +5,9 @@
  */
 import { useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
-import { CalendarRange, Info, Loader2, Users } from 'lucide-react';
+import { CalendarRange, Check, Info, Loader2, Users } from 'lucide-react';
 import { buildBinaryMediaUrl } from '@/lib/api';
-import { formatDateTime } from '@/lib/utils';
+import { cn, formatDateTime } from '@/lib/utils';
 import { useArchiveStore } from '@/store/useArchiveStore';
 import { ArchiveAvatar } from '@/components/ui/ArchiveAvatar';
 
@@ -17,7 +17,9 @@ export function ChatInfoPopover() {
   const cacheRevision = useArchiveStore(s => s.chatRevision);
   const detail = useArchiveStore(s => s.conversationDetail);
   const loading = useArchiveStore(s => s.conversationDetailLoading);
+  const selfSenderByAccount = useArchiveStore(s => s.selfSenderByAccount);
   const loadDetail = useArchiveStore(s => s.loadConversationDetail);
+  const setChatSelfSender = useArchiveStore(s => s.setChatSelfSender);
 
   const [open, setOpen] = useState(false);
 
@@ -25,6 +27,7 @@ export function ChatInfoPopover() {
 
   const accountId = status?.account_id || '';
   const generation = status?.source_generation || 0;
+  const selfUsername = accountId ? selfSenderByAccount[accountId] || '' : '';
   const participants = detail?.participants || [];
 
   return (
@@ -103,10 +106,11 @@ export function ChatInfoPopover() {
                           source_username: person.source_username,
                         })
                       : '';
+                  const isSelf = !!selfUsername && selfUsername === person.source_username;
                   return (
                     <div
                       key={person.source_username}
-                      className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)] transition-colors"
+                      className="group flex items-center gap-2.5 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)] transition-colors"
                     >
                       <ArchiveAvatar src={avatarUrl} title={person.display_name} size="xs" />
                       <div className="min-w-0 flex-1">
@@ -119,6 +123,22 @@ export function ChatInfoPopover() {
                           </div>
                         )}
                       </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setChatSelfSender(isSelf ? null : person.source_username, person.display_name)
+                        }
+                        title={isSelf ? '点击取消本人标记' : '设为本人（消息靠右显示）'}
+                        className={cn(
+                          'shrink-0 inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-all cursor-pointer',
+                          isSelf
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'text-[var(--text-tertiary)] opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        {isSelf && <Check className="h-3 w-3" />}
+                        <span>{isSelf ? '本人' : '设为本人'}</span>
+                      </button>
                     </div>
                   );
                 })}
