@@ -854,6 +854,66 @@ class ChatCache:
                 "first_date": first, "last_date": last, "unknown_time_count": conversation["message_count"] - known,
                 "message_count": conversation["message_count"]}
 
+    def media_messages(self, conversation_id, *, kind="all", offset=0, limit=60):
+        """按时间倒序分页返回当前会话中的图片与视频消息摘要，供右侧画廊与定位跳转使用。"""
+        if kind not in ("all", "image", "video"):
+            raise CacheError("invalid_params", "媒体筛选类型无效。")
+        _integer(offset, "列表位置", 0, 2 ** 63 - 1)
+        _integer(limit, "列表条数", 1, 120)
+        type_clause = {
+            "all": "json_extract(record,'$.base_type') IN (2,3,43,62)",
+            "image": "json_extract(record,'$.base_type') IN (2,3)",
+            "video": "json_extract(record,'$.base_type') IN (43,62)",
+        }[kind]
+        with closing(self._connect()) as connection:
+            conversation = self._conversation_on(connection, conversation_id)
+            self._require_prepared(connection, conversation)
+            counts_row = connection.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN json_extract(record,'$.base_type') IN (2,3) THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN json_extract(record,'$.base_type') IN (43,62) THEN 1 ELSE 0 END), 0) "
+                "FROM messages WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            image_count = int(counts_row[0] or 0)
+            video_count = int(counts_row[1] or 0)
+            total = image_count + video_count if kind == "all" else (image_count if kind == "image" else video_count)
+            rows = connection.execute(
+                "SELECT message_id,record_index,date,record FROM messages "
+                f"WHERE conversation_id=? AND {type_clause} "
+                "ORDER BY record_index DESC LIMIT ? OFFSET ?",
+                (conversation_id, limit + 1, offset),
+            ).fetchall()
+        has_more = len(rows) > limit
+        selected = rows[:limit]
+        items = []
+        for row in selected:
+            record = self._context_record(row["record"], conversation["username"])
+            base_type = int(record.get("base_type") or 0)
+            fields = record.get("content_fields") or {}
+            duration_ms = fields.get("duration_ms") if isinstance(fields.get("duration_ms"), (int, float)) else 0
+            items.append({
+                "message_id": row["message_id"],
+                "record_index": row["record_index"],
+                "media_kind": "video" if base_type in (43, 62) else "image",
+                "base_type": base_type,
+                "time": int(record.get("time") or 0),
+                "date": row["date"] or _day(record.get("time")),
+                "sender_username": str(record.get("sender_username") or ""),
+                "duration_ms": max(0, int(duration_ms)),
+                "summary": _short_text(str(record.get("summary") or ""), 128),
+            })
+        return {
+            **self._binding(conversation_id),
+            "kind": kind,
+            "items": items,
+            "total": total,
+            "image_count": image_count,
+            "video_count": video_count,
+            "offset": offset,
+            "next_offset": offset + len(items) if has_more else None,
+        }
+
     def _cursor(self, conversation_id, purpose, position, query="", direction="forward", date=None,
                 date_from=None, date_to=None):
         window = {"date_from": date_from, "date_to": date_to} if date_from is not None or date_to is not None else {}

@@ -344,6 +344,32 @@ export interface ChatConversationDetail {
   participants_total: number;
 }
 
+export type ChatMediaFilterKind = 'all' | 'image' | 'video';
+
+export interface ChatMediaGalleryItem {
+  message_id: string;
+  record_index: number;
+  media_kind: 'image' | 'video';
+  base_type: number;
+  time: number;
+  date: string | null;
+  sender_username: string;
+  sender_display_name: string;
+  duration_ms: number;
+  summary: string;
+}
+
+export interface ChatMediaListPage {
+  conversation_id: string;
+  kind: ChatMediaFilterKind;
+  items: ChatMediaGalleryItem[];
+  total: number;
+  image_count: number;
+  video_count: number;
+  offset: number;
+  next_offset: number | null;
+}
+
 export interface UpdateAssetInfo {
   filename: string;
   url: string;

@@ -10,6 +10,8 @@ import type {
   ChatConversation,
   ChatConversationDetail,
   ChatDatesPage,
+  ChatMediaFilterKind,
+  ChatMediaListPage,
   ChatMessage,
   MomentsAlbum,
   MomentsMonthsPage,
@@ -140,10 +142,11 @@ class ArchiveReadCache {
   readonly chatSessions = new LruCache<ChatSessionSnapshot>(24);
   readonly momentsAlbums = new LruCache<MomentsAlbumSnapshot>(16);
 
-  // 辅助元数据缓存（日历月份分布、会话详情、长消息全文、朋友圈月份导航）
+  // 辅助元数据缓存（日历月份分布、会话详情、长消息全文、聊天图片视频画廊、朋友圈月份导航）
   readonly chatDates = new LruCache<ChatDatesPage>(128);
   readonly chatDetails = new LruCache<ChatConversationDetail>(64);
   readonly chatRecords = new LruCache<string>(64);
+  readonly chatMediaLists = new LruCache<ChatMediaListPage>(48);
   readonly momentsMonths = new LruCache<MomentsMonthsPage>(32);
 
   // 数据概览页快照缓存
@@ -175,6 +178,7 @@ class ArchiveReadCache {
     this.chatDates.clear();
     this.chatDetails.clear();
     this.chatRecords.clear();
+    this.chatMediaLists.clear();
     this.overview = null;
   }
 
@@ -208,6 +212,11 @@ class ArchiveReadCache {
   /** 构造聊天长消息正文缓存键。 */
   chatRecordKey(revision: string, conversationId: string, messageId: string): string {
     return `${revision}|${conversationId}|${messageId}`;
+  }
+
+  /** 构造聊天图片与视频画廊缓存键。 */
+  chatMediaListKey(revision: string, conversationId: string, kind: ChatMediaFilterKind): string {
+    return `${revision}|${conversationId}|${kind}`;
   }
 
   /** 构造朋友圈相册维度缓存键。 */

@@ -770,6 +770,74 @@ class DesktopServerTests(unittest.TestCase):
         self.assertTrue(p1_again["value"]["ready"])
         self.assertIsNone(p1_again["value"]["job"])
 
+    def test_chat_media_list_filters_paging_and_locate(self):
+        """验证 chat.media_list 图片/视频筛选、倒序分页、排除表情包及点击定位聊天位置。"""
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        from chat_cache import ChatCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard = root / "message_0.sqlite"
+            peer = "peer_media_demo"
+            table = "Msg_" + hashlib.md5(peer.encode("utf-8")).hexdigest()
+            with closing(sqlite3.connect(shard)) as conn:
+                conn.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY)")
+                conn.executemany("INSERT INTO Name2Id(rowid,user_name) VALUES(?,?)", [(1, "self_u"), (2, peer)])
+                conn.execute(
+                    f'CREATE TABLE "{table}"(local_id INTEGER PRIMARY KEY,server_id INTEGER,local_type INTEGER,'
+                    "sort_seq INTEGER,real_sender_id INTEGER,create_time INTEGER,message_content,WCDB_CT_message_content INTEGER)"
+                )
+                rows = [
+                    (1, 1001, 1, 1, 1, 1794000000, "普通文本消息", 0),
+                    (2, 1002, 3, 2, 2, 1794000100, '<msg><img md5="aaa" length="1024"/></msg>', 0),
+                    (3, 1003, 47, 3, 1, 1794000200, '<msg><emoji md5="bbb"/></msg>', 0),
+                    (4, 1004, 43, 4, 2, 1794000300, '<msg><videomsg playlength="15" md5="ccc"/></msg>', 0),
+                    (5, 1005, 3, 5, 1, 1794000400, '<msg><img md5="ddd" length="2048"/></msg>', 0),
+                ]
+                conn.executemany(f'INSERT INTO "{table}" VALUES(?,?,?,?,?,?,?,?)', rows)
+                conn.commit()
+
+            cache = ChatCache.build(
+                root / "records.sqlite",
+                [shard],
+                account_id="acc-media",
+                source_generation=1,
+                revision="rev-media",
+                read_at="2027-01-02T02:00:00+08:00",
+                names={"self_u": "我", peer: "小林"},
+            )
+            conv_id = cache.list_conversations()[0]["id"]
+
+            # 1. 全部媒体（2 图片 + 1 视频，排除 local_type=47 表情），按时间倒序且支持分页
+            page1 = cache.media_messages(conv_id, kind="all", offset=0, limit=2)
+            self.assertEqual(page1["total"], 3)
+            self.assertEqual(page1["image_count"], 2)
+            self.assertEqual(page1["video_count"], 1)
+            self.assertEqual([i["media_kind"] for i in page1["items"]], ["image", "video"])
+            self.assertEqual(page1["items"][1]["duration_ms"], 15000)
+            self.assertEqual(page1["next_offset"], 2)
+
+            page2 = cache.media_messages(conv_id, kind="all", offset=2, limit=2)
+            self.assertEqual(len(page2["items"]), 1)
+            self.assertIsNone(page2["next_offset"])
+
+            # 2. 仅筛选图片 / 仅筛选视频
+            only_imgs = cache.media_messages(conv_id, kind="image")
+            self.assertEqual(only_imgs["total"], 2)
+            self.assertTrue(all(i["media_kind"] == "image" for i in only_imgs["items"]))
+
+            only_vids = cache.media_messages(conv_id, kind="video")
+            self.assertEqual(only_vids["total"], 1)
+            self.assertEqual(only_vids["items"][0]["media_kind"], "video")
+
+            # 3. 拿到媒体 message_id 直接定位回原聊天消息位置
+            target_mid = only_vids["items"][0]["message_id"]
+            located = cache.locate(conv_id, message_id=target_mid)
+            self.assertEqual(located["message_id"], target_mid)
+            self.assertEqual(located["record_index"], only_vids["items"][0]["record_index"])
+
 
 if __name__ == "__main__":
     unittest.main()

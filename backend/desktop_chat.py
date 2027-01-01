@@ -245,6 +245,7 @@ class ChatBackendMixin:
                 "chat.conversations": self.chat_conversations,
                 "chat.conversation": self.chat_conversation,
                 "chat.dates": self.chat_dates,
+                "chat.media_list": self.chat_media_list,
                 "chat.messages": self.chat_messages,
                 "chat.search": self.chat_search,
                 "chat.locate": self.chat_locate,
@@ -739,6 +740,32 @@ class ChatBackendMixin:
             conversation = self._chat_conversation_locked(value, params)
             self._chat_require_records(value, conversation)
             return value.cache.dates(conversation["id"], month=params.get("month"))
+
+    def chat_media_list(self, params):
+        """分页获取指定会话的图片与视频消息索引，供右侧媒体面板与点击跳转使用。"""
+        with self._lock:
+            value = self._chat_bound_locked(params)
+            conversation = self._chat_conversation_locked(value, params)
+            self._chat_require_records(value, conversation)
+            kind = params.get("kind", "all")
+            offset = _int(params.get("offset", 0), "列表位置")
+            limit = _int(params.get("limit", 60), "列表条数", 1, 120)
+            page = value.cache.media_messages(conversation["id"], kind=kind, offset=offset, limit=limit)
+            for item in page["items"]:
+                username = item.get("sender_username") or ""
+                person = (
+                    _profile_preview(
+                        value.profiles.profile(
+                            username,
+                            is_group_context=conversation["is_group"],
+                            include_avatar=False,
+                        )
+                    )
+                    if username
+                    else None
+                )
+                item["sender_display_name"] = person["display_name"][:MAX_ROW_LABEL_CHARS] if person else "未知发送者"
+            return page
 
     def chat_messages(self, params):
         with self._lock:

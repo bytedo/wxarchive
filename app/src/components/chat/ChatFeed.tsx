@@ -19,6 +19,7 @@ import {
   ExternalLink,
   FileText,
   FolderOpen,
+  Images,
   Layers,
   Link2,
   Loader2,
@@ -41,6 +42,7 @@ import { ArchiveAvatar } from '@/components/ui/ArchiveAvatar';
 import { HighlightText } from '@/components/ui/HighlightText';
 import { ChatCalendarPopover } from './ChatCalendarPopover';
 import { ChatInfoPopover } from './ChatInfoPopover';
+import { ChatMediaPanel } from './ChatMediaPanel';
 import { ChatSelfPickerPopover } from './ChatSelfPickerPopover';
 import { ForwardMessageDialog, type ForwardChildItem, type ForwardLayer } from './ForwardMessageDialog';
 
@@ -332,6 +334,7 @@ export function ChatFeed({
   const returnStack = useArchiveStore(s => s.chatReturnStack);
   const scrollPolicy = useArchiveStore(s => s.chatScrollPolicy);
   const selfSenderByAccount = useArchiveStore(s => s.selfSenderByAccount);
+  const mediaPanelOpen = useArchiveStore(s => s.chatMediaPanelOpen);
 
   const applyFilters = useArchiveStore(s => s.applyChatFilters);
   const jumpToLatest = useArchiveStore(s => s.jumpToChatLatest);
@@ -341,6 +344,7 @@ export function ChatFeed({
   const returnToPrevious = useArchiveStore(s => s.returnToPreviousChatPosition);
   const rememberChatScrollTop = useArchiveStore(s => s.rememberChatScrollTop);
   const setChatSelfSender = useArchiveStore(s => s.setChatSelfSender);
+  const toggleChatMediaPanel = useArchiveStore(s => s.toggleChatMediaPanel);
   const expandChatRecord = useArchiveStore(s => s.expandChatRecord);
   const openChatMediaFile = useArchiveStore(s => s.openChatMediaFile);
   const showToast = useArchiveStore(s => s.showToast);
@@ -640,6 +644,21 @@ export function ChatFeed({
 
           <button
             type="button"
+            title="在右侧查看当前会话的图片与视频，点击可跳转定位聊天记录"
+            onClick={() => void toggleChatMediaPanel()}
+            className={cn(
+              'inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors cursor-pointer',
+              mediaPanelOpen
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            <Images className="h-3.5 w-3.5" />
+            <span>图片视频</span>
+          </button>
+
+          <button
+            type="button"
             title="查找消息 (Ctrl+F)"
             onClick={() => setSearchOpen(v => !v)}
             className={cn(
@@ -668,6 +687,9 @@ export function ChatFeed({
         </div>
       </header>
 
+      {/* 主体左右分栏：左侧聊天记录流，右侧按需展开图片与视频画廊 */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="relative flex min-w-0 flex-1 flex-col">
       {/* 上下文/引用跳转后的返回提示条 */}
       <AnimatePresence initial={false}>
         {topReturn && (
@@ -1097,6 +1119,13 @@ export function ChatFeed({
           </motion.button>
         )}
       </AnimatePresence>
+        </div>
+
+        {/* 右侧图片与视频查看画廊（点击任意媒体立即定位左侧聊天记录） */}
+        <AnimatePresence initial={false}>
+          {mediaPanelOpen && <ChatMediaPanel />}
+        </AnimatePresence>
+      </div>
 
       {/* 合并转发多层嵌套弹窗 */}
       <ForwardMessageDialog root={forwardLayer} onClose={() => setForwardLayer(null)} />

@@ -97,6 +97,7 @@ ALLOWED_METHODS = frozenset({
     "chat.conversations",
     "chat.conversation",
     "chat.dates",
+    "chat.media_list",
     "chat.messages",
     "chat.search",
     "chat.locate",

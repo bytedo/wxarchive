@@ -35,6 +35,9 @@ import type {
   ChatDatesPage,
   ChatListKind,
   ChatListOrder,
+  ChatMediaFilterKind,
+  ChatMediaGalleryItem,
+  ChatMediaListPage,
   ChatMessage,
   Description,
   Discovery,
@@ -144,6 +147,16 @@ interface ArchiveState {
   conversationDetailLoading: boolean;
   /** 按账号持久化保存的用户本人 sender_username（用于真实模式下将本人消息靠右展示） */
   selfSenderByAccount: Record<string, string>;
+  /** 右侧「图片与视频」画廊面板状态 */
+  chatMediaPanelOpen: boolean;
+  chatMediaKind: ChatMediaFilterKind;
+  chatMediaItems: ChatMediaGalleryItem[];
+  chatMediaTotal: number;
+  chatMediaImageCount: number;
+  chatMediaVideoCount: number;
+  chatMediaNextOffset: number | null;
+  chatMediaLoading: boolean;
+  chatMediaActiveId: string | null;
   chatReturnStack: ChatReadingSnapshot[];
   chatScrollPolicy: {
     seq: number;
@@ -215,6 +228,10 @@ interface ArchiveState {
   loadChatDates: (month?: string) => Promise<void>;
   loadConversationDetail: () => Promise<void>;
   setChatSelfSender: (username: string | null, displayName?: string) => void;
+  toggleChatMediaPanel: (next?: boolean) => Promise<void>;
+  setChatMediaKind: (kind: ChatMediaFilterKind) => Promise<void>;
+  loadChatMediaList: (kind?: ChatMediaFilterKind, append?: boolean) => Promise<void>;
+  jumpToChatMediaMessage: (messageId: string) => Promise<void>;
   locateChatMessage: (messageId: string, isQuote?: boolean) => Promise<void>;
   returnToPreviousChatPosition: () => void;
   rememberChatScrollTop: (conversationId: string, scrollTop: number) => void;
@@ -255,6 +272,7 @@ let sourceEpoch = 0;
 let listRequestSeq = 0;
 let momentsRequestSeq = 0;
 let chatRequestSeq = 0;
+let chatMediaRequestSeq = 0;
 let overviewRequestSeq = 0;
 let toastCounter = 0;
 let anchorSeq = 0;
@@ -811,6 +829,15 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
     conversationDetail: null,
     conversationDetailLoading: false,
     selfSenderByAccount: loadSavedSelfSenders(),
+    chatMediaPanelOpen: false,
+    chatMediaKind: 'all',
+    chatMediaItems: [],
+    chatMediaTotal: 0,
+    chatMediaImageCount: 0,
+    chatMediaVideoCount: 0,
+    chatMediaNextOffset: null,
+    chatMediaLoading: false,
+    chatMediaActiveId: null,
     chatReturnStack: [],
     chatScrollPolicy: { seq: 0, mode: 'bottom' },
 
@@ -1099,6 +1126,12 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
           messages: [],
           chatDates: null,
           conversationDetail: null,
+          chatMediaItems: [],
+          chatMediaTotal: 0,
+          chatMediaImageCount: 0,
+          chatMediaVideoCount: 0,
+          chatMediaNextOffset: null,
+          chatMediaActiveId: null,
           chatReturnStack: [],
         });
         await loadCurrentDomainList('', 0, false);
@@ -1133,6 +1166,13 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
           activeConversation: null,
           messages: [],
           chatDates: null,
+          chatMediaPanelOpen: false,
+          chatMediaItems: [],
+          chatMediaTotal: 0,
+          chatMediaImageCount: 0,
+          chatMediaVideoCount: 0,
+          chatMediaNextOffset: null,
+          chatMediaActiveId: null,
           chatReturnStack: [],
           lightbox: null,
           resultDialogJob: null,
@@ -1424,7 +1464,11 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
               messagesLoading: false,
               messagesLoadingOlder: false,
               messagesLoadingNewer: false,
+              chatMediaActiveId: null,
             });
+            if (get().chatMediaPanelOpen) {
+              void get().loadChatMediaList(get().chatMediaKind, false);
+            }
             return;
           }
         }
@@ -1439,6 +1483,12 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
           chatDateTo: '',
           chatDates: cacheRevision ? readCache.chatDates.get(readCache.chatDatesKey(cacheRevision, id)) || null : null,
           conversationDetail: convKey ? readCache.chatDetails.get(convKey) || null : null,
+          chatMediaItems: [],
+          chatMediaTotal: 0,
+          chatMediaImageCount: 0,
+          chatMediaVideoCount: 0,
+          chatMediaNextOffset: null,
+          chatMediaActiveId: null,
           chatReturnStack: [],
         });
         try {
@@ -1528,6 +1578,9 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
             chatScrollPolicy: { seq: ++chatScrollSeq, mode: 'bottom' },
             messagesLoading: false,
           }));
+          if (get().chatMediaPanelOpen) {
+            void get().loadChatMediaList(get().chatMediaKind, false);
+          }
         } catch (err) {
           if (!isStale()) {
             set({ messagesLoading: false, error: toBackendError(err) });
@@ -2182,6 +2235,104 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       } else {
         get().showToast('已取消本人视角，恢复默认展示');
       }
+    },
+
+    async toggleChatMediaPanel(next) {
+      const target = next ?? !get().chatMediaPanelOpen;
+      set({ chatMediaPanelOpen: target });
+      if (target && get().activeConversation) {
+        await get().loadChatMediaList(get().chatMediaKind, false);
+      }
+    },
+
+    async setChatMediaKind(kind) {
+      if (kind === get().chatMediaKind && get().chatMediaItems.length > 0) return;
+      set({ chatMediaKind: kind });
+      if (get().activeConversation) {
+        await get().loadChatMediaList(kind, false);
+      }
+    },
+
+    async loadChatMediaList(kind = get().chatMediaKind, append = false) {
+      const conv = get().activeConversation;
+      if (!conv) return;
+      const binding = requireBinding();
+      const revision = get().chatRevision;
+      const captured = sourceEpoch;
+      const convId = conv.id;
+      const cacheKey = revision ? readCache.chatMediaListKey(revision, convId, kind) : '';
+
+      if (!append && cacheKey) {
+        const cached = readCache.chatMediaLists.get(cacheKey);
+        if (cached) {
+          set({
+            chatMediaKind: kind,
+            chatMediaItems: cached.items,
+            chatMediaTotal: cached.total,
+            chatMediaImageCount: cached.image_count,
+            chatMediaVideoCount: cached.video_count,
+            chatMediaNextOffset: cached.next_offset,
+            chatMediaLoading: false,
+          });
+          return;
+        }
+      }
+
+      const offset = append ? get().chatMediaNextOffset : 0;
+      if (append && (offset === null || get().chatMediaLoading)) return;
+      const reqSeq = ++chatMediaRequestSeq;
+      set({ chatMediaKind: kind, chatMediaLoading: true });
+      try {
+        const page = await rpc<ChatMediaListPage>('chat.media_list', {
+          ...binding,
+          cache_revision: revision,
+          conversation_id: convId,
+          kind,
+          offset: offset ?? 0,
+          limit: 60,
+        });
+        if (captured !== sourceEpoch || reqSeq !== chatMediaRequestSeq || get().activeConversation?.id !== convId) {
+          return;
+        }
+        const mergedItems = append
+          ? (() => {
+              const seen = new Set(get().chatMediaItems.map(i => i.message_id));
+              return [...get().chatMediaItems, ...page.items.filter(i => !seen.has(i.message_id))];
+            })()
+          : page.items;
+        const mergedPage: ChatMediaListPage = {
+          ...page,
+          items: mergedItems,
+        };
+        if (cacheKey) {
+          readCache.chatMediaLists.set(cacheKey, mergedPage);
+        }
+        set({
+          chatMediaItems: mergedItems,
+          chatMediaTotal: page.total,
+          chatMediaImageCount: page.image_count,
+          chatMediaVideoCount: page.video_count,
+          chatMediaNextOffset: page.next_offset,
+          chatMediaLoading: false,
+        });
+      } catch (err) {
+        if (captured === sourceEpoch && reqSeq === chatMediaRequestSeq) {
+          set({ chatMediaLoading: false, error: toBackendError(err) });
+        }
+      }
+    },
+
+    async jumpToChatMediaMessage(messageId) {
+      if (!messageId) return;
+      set({ chatMediaActiveId: messageId });
+      // 若目标消息已在当前聊天消息流窗口中，直接平滑居中高亮，零网络请求
+      if (get().messages.some(m => m.message_id === messageId)) {
+        set({
+          chatScrollPolicy: { seq: ++chatScrollSeq, mode: 'highlight', targetId: messageId },
+        });
+        return;
+      }
+      await get().locateChatMessage(messageId, false);
     },
 
     async locateChatMessage(messageId, isQuote = false) {
