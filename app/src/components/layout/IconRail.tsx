@@ -47,6 +47,10 @@ export function IconRail({
   const accounts = useArchiveStore(s => s.accounts);
   const accountId = useArchiveStore(s => s.accountId);
   const discovering = useArchiveStore(s => s.discovering);
+  const updateStatus = useArchiveStore(s => s.updateStatus);
+  const hasUpdateBadge = Boolean(
+    updateStatus?.has_update || updateStatus?.state === 'ready_reload' || updateStatus?.state === 'ready_restart',
+  );
 
   const discover = useArchiveStore(s => s.discover);
   const selectAccount = useArchiveStore(s => s.selectAccount);
@@ -146,9 +150,15 @@ export function IconRail({
                 type="button"
                 aria-label="偏好设置"
                 onClick={onOpenSettings}
-                className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                className="relative flex h-9 w-9 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
                 <Settings className="h-[17px] w-[17px]" />
+                {hasUpdateBadge && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-rail)]"
+                  />
+                )}
               </button>
             </Tooltip.Trigger>
             <Tooltip.Portal>
@@ -157,7 +167,9 @@ export function IconRail({
                 sideOffset={10}
                 className="z-50 rounded-lg bg-[#1d1d1f] px-2.5 py-1 text-xs font-medium text-white shadow-md"
               >
-                偏好设置
+                {hasUpdateBadge && updateStatus?.latest?.version
+                  ? `偏好设置 · 发现新版本 v${updateStatus.latest.version}`
+                  : '偏好设置'}
               </Tooltip.Content>
             </Tooltip.Portal>
           </Tooltip.Root>

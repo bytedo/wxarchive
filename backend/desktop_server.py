@@ -44,6 +44,7 @@ from urllib.request import Request, build_opener
 from batch_sns_export import allowed_cdn, cdn_url, decrypt as decrypt_sns_media, file_type as sns_file_type
 from desktop_backend import BackendError, DesktopBackend, PROTOCOL_VERSION, public_error
 from desktop_moments import _AssetCancel, _ThumbnailRedirects, _checked_cdn, _read_local
+from updater import UpdateError, UpdateManager
 from version import APP_NAME, APP_VERSION
 
 
@@ -110,6 +111,12 @@ ALLOWED_METHODS = frozenset({
     "moments.posts",
     "moments.months",
     "moments.asset",
+    "update.status",
+    "update.check",
+    "update.apply",
+    "update.install_restart",
+    "update.rollback_ui",
+    "update.cancel",
 })
 
 
@@ -260,11 +267,16 @@ class ArchiveHTTPServer(ThreadingHTTPServer):
         token: str,
         allowed_origins: frozenset[str] = frozenset(),
         static_dir: Path | None = None,
+        app_dir: Path | None = None,
+        parent_pid: int = 0,
+        updater: UpdateManager | None = None,
     ):
         self.backend = backend
         self.token = token
         self.allowed_origins = allowed_origins
+        self._static_lock = threading.Lock()
         self.static_dir = static_dir.resolve() if static_dir is not None else None
+        self.parent_pid = parent_pid
         # 仅在启用原生宿主静态托管模式时签发一次性引导码，用于换取 HttpOnly 同源会话 Cookie
         self._boot_lock = threading.Lock()
         self.boot_code: str | None = secrets.token_urlsafe(32) if self.static_dir is not None else None
@@ -276,7 +288,52 @@ class ArchiveHTTPServer(ThreadingHTTPServer):
         self._shutdown_once = threading.Lock()
         self._shutting_down = False
         backend._sink = self.events.publish
+        self.updater = updater or UpdateManager(
+            data_dir=backend.data_dir,
+            bundled_static_dir=self.static_dir,
+            app_dir=app_dir,
+            core_version=APP_VERSION,
+            protocol_version=PROTOCOL_VERSION,
+            demo=bool(backend.demo),
+            on_event=self.events.publish,
+            on_static_dir_changed=self.set_active_static_dir,
+        )
+        # 若本地存在已验证的前端热更目录，启动即无缝接管静态服务路径
+        active_hot = self.updater.active_static_dir()
+        if active_hot is not None:
+            self.static_dir = active_hot
         super().__init__(server_address, ArchiveRequestHandler)
+
+    def get_active_static_dir(self) -> Path | None:
+        """线程安全获取当前生效的静态前端目录（热更新完成后立即切换至新目录）。"""
+        with self._static_lock:
+            return self.static_dir
+
+    def set_active_static_dir(self, new_dir: Path) -> None:
+        """原子切换本地静态托管目录（用于前端热更新与一键回滚）。"""
+        resolved = Path(new_dir).resolve()
+        if (resolved / "index.html").is_file():
+            with self._static_lock:
+                self.static_dir = resolved
+
+    def handle_update_rpc(self, method: str, params: dict) -> dict:
+        """处理应用内更新检测、热更新下载、全量自更新与回滚 RPC（独立于主任务锁）。"""
+        if method == "update.status":
+            return self.updater.status()
+        if method == "update.check":
+            return self.updater.check(force=bool(params.get("force", False)))
+        if method == "update.apply":
+            return self.updater.apply()
+        if method == "update.install_restart":
+            return self.updater.launch_full_install(
+                parent_pid=self.parent_pid,
+                host_managed=bool(params.get("host_managed", False)),
+            )
+        if method == "update.rollback_ui":
+            return self.updater.rollback_hot_ui()
+        if method == "update.cancel":
+            return self.updater.cancel()
+        raise UpdateError("unknown_method", "不支持的更新操作。")
 
     def consume_boot_code(self, candidate: str) -> bool:
         """原子校验并作废一次性引导码，避免本机其他进程复用。"""
@@ -801,8 +858,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _handle_static_file(self, url_path: str) -> None:
-        """向已通过一次性引导认证的本地原生宿主提供静态前端文件。"""
-        static_root = self.server.static_dir
+        """向已通过一次性引导认证的本地原生宿主提供静态前端文件（自动跟随热更新目录）。"""
+        static_root = self.server.get_active_static_dir()
         if static_root is None:
             self._send_json(404, {"ok": False, "error": {"code": "not_found", "message": "未找到请求的接口。"}})
             return
@@ -990,6 +1047,16 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             self.server.request_shutdown()
             return
 
+        if method.startswith("update."):
+            try:
+                result = self.server.handle_update_rpc(method, params)
+                self._send_json(200, {"ok": True, "value": result})
+            except UpdateError as err:
+                self._send_json(200, {"ok": False, "error": {"code": err.code, "message": err.message}})
+            except Exception as error:
+                self._send_json(200, {"ok": False, "error": public_error(error)})
+            return
+
         try:
             cache_reset_method = method in {"disconnect", "connect", "select_account"}
             if cache_reset_method:
@@ -1094,18 +1161,25 @@ def start_server(
     token: str | None = None,
     allowed_origins: frozenset[str] = frozenset(),
     static_dir: str | Path | None = None,
+    app_dir: str | Path | None = None,
+    parent_pid: int = 0,
     backend: DesktopBackend | None = None,
+    updater: UpdateManager | None = None,
 ) -> ArchiveHTTPServer:
     """创建并绑定本地并发后台服务实例（供命令行及测试复用）。"""
     instance = backend or DesktopBackend(demo=demo, data_dir=data_dir, bundle_dir=bundle_dir, cache_dir=cache_dir)
     secret = token or secrets.token_urlsafe(32)
     static_path = Path(static_dir).resolve() if static_dir else None
+    app_path = Path(app_dir).resolve() if app_dir else None
     return ArchiveHTTPServer(
         (host, port),
         backend=instance,
         token=secret,
         allowed_origins=allowed_origins,
         static_dir=static_path,
+        app_dir=app_path,
+        parent_pid=parent_pid,
+        updater=updater,
     )
 
 
@@ -1118,6 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache-dir", default=None, help="持久解密数据库缓存目录")
     parser.add_argument("--bundle-dir", default=None, help="资源根目录")
     parser.add_argument("--static-dir", default=None, help="可选原生 WebView2 宿主托管的静态前端目录")
+    parser.add_argument("--app-dir", default=None, help="可选原生宿主安装根目录（用于完整包自动升级）")
     parser.add_argument("--parent-pid", type=int, default=0, help="宿主进程 PID，宿主退出时自动停止")
     parser.add_argument("--allow-origin", action="append", default=[], help="额外允许的本地开发 Origin")
     args = parser.parse_args(argv)
@@ -1133,6 +1208,8 @@ def main(argv: list[str] | None = None) -> int:
         token=args.token or None,
         allowed_origins=frozenset(args.allow_origin),
         static_dir=args.static_dir,
+        app_dir=args.app_dir,
+        parent_pid=args.parent_pid,
     )
     actual_host, actual_port = server.server_address[:2]
 

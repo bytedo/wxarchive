@@ -301,6 +301,9 @@ export interface Job extends SourceBinding {
   total: number;
   progress: number;
   cancelable?: boolean;
+  can_cancel?: boolean;
+  cancel_requested?: boolean;
+  plan?: Record<string, unknown>;
   result?: ExportResult | null;
   error?: BackendError | null;
   progress_detail?: {
@@ -339,4 +342,63 @@ export interface ChatConversationDetail {
   conversation: ChatConversation;
   participants: ChatParticipant[];
   participants_total: number;
+}
+
+export interface UpdateAssetInfo {
+  filename: string;
+  url: string;
+  sha256: string;
+  size: number;
+  ui_version?: string;
+  min_backend_version?: string;
+}
+
+export interface UpdateReleaseManifest {
+  schema_version: number;
+  version: string;
+  tag: string;
+  published_at: string;
+  release_url: string;
+  min_backend_version: string;
+  protocol_version: number;
+  notes: string;
+  hot_ui?: UpdateAssetInfo | null;
+  full_package?: UpdateAssetInfo | null;
+}
+
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up_to_date'
+  | 'downloading'
+  | 'verifying'
+  | 'ready_reload'
+  | 'ready_restart'
+  | 'error';
+
+export type UpdateMode = 'none' | 'hot_ui' | 'full_package' | 'manual';
+
+export interface UpdateStatus {
+  app_name: string;
+  repo: string;
+  core_version: string;
+  ui_version: string;
+  effective_version: string;
+  hot_ui_active: boolean;
+  can_hot_ui: boolean;
+  can_self_replace: boolean;
+  state: UpdateState;
+  message: string;
+  progress: number;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  has_update: boolean;
+  update_mode: UpdateMode;
+  last_checked_at: string;
+  latest?: UpdateReleaseManifest | null;
+  staged_version: string;
+  error?: BackendError | null;
+  releases_url: string;
+  demo: boolean;
 }

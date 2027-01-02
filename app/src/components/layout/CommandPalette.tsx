@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Sparkles,
   Sun,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -57,6 +58,7 @@ export function CommandPalette({
   const openItem = useArchiveStore(s => s.openItem);
   const toggleBatchMode = useArchiveStore(s => s.toggleBatchMode);
   const refreshList = useArchiveStore(s => s.refreshList);
+  const checkForUpdates = useArchiveStore(s => s.checkForUpdates);
   const disconnect = useArchiveStore(s => s.disconnect);
 
   const [query, setQuery] = useState('');
@@ -170,10 +172,18 @@ export function CommandPalette({
         id: 'open-settings',
         group: 'action',
         title: '打开偏好设置',
-        subtitle: '外观、动效强度与默认导出目录',
+        subtitle: '外观、动效强度、热更新与默认导出目录',
         icon: <Settings className="h-4 w-4" />,
         shortcut: ',',
         run: onOpenSettings,
+      },
+      {
+        id: 'check-updates',
+        group: 'action',
+        title: '检查软件更新',
+        subtitle: '从 GitHub Release 检查新版本并支持秒级热更新',
+        icon: <Sparkles className="h-4 w-4 text-[var(--accent)]" />,
+        run: () => void checkForUpdates(true, false),
       },
       ...(connected
         ? [
@@ -211,6 +221,7 @@ export function CommandPalette({
     onToggleTheme,
     onOpenSettings,
     onSelectOverview,
+    checkForUpdates,
     disconnect,
   ]);
 

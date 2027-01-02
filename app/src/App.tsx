@@ -12,6 +12,7 @@ import { useArchiveStore } from '@/store/useArchiveStore';
 import type { ArchiveScope } from '@/types/archive';
 import { AmbientWelcome } from '@/components/motion/AmbientWelcome';
 import { DynamicIsland } from '@/components/motion/DynamicIsland';
+import { UpdateToastCard } from '@/components/motion/UpdateToastCard';
 import { IconRail, type NavSection } from '@/components/layout/IconRail';
 import { CatalogSidebar } from '@/components/layout/CatalogSidebar';
 import { CommandPalette } from '@/components/layout/CommandPalette';
@@ -22,6 +23,7 @@ import { OverviewDashboard } from '@/components/overview/OverviewDashboard';
 import { ExportDialog } from '@/components/dialogs/ExportDialog';
 import { SettingsDialog } from '@/components/dialogs/SettingsDialog';
 import { JobResultDialog } from '@/components/dialogs/JobResultDialog';
+import { UpdateDialog } from '@/components/dialogs/UpdateDialog';
 
 export function App() {
   const bootstrap = useArchiveStore(s => s.bootstrap);
@@ -192,14 +194,13 @@ export function App() {
               <OverviewDashboard
                 onJumpToDomainItem={(targetDomain, itemId) => {
                   setSection(targetDomain);
-                  void setDomain(targetDomain).then(() => useArchiveStore.getState().openItem(itemId));
+                  void setDomain(targetDomain, itemId);
                 }}
                 onJumpToMonth={(albumId, ym) => {
                   const [y, m] = ym.split('-').map(Number);
                   const lastDay = String(new Date(y, m, 0).getDate()).padStart(2, '0');
                   setSection('moments');
-                  void setDomain('moments').then(async () => {
-                    await useArchiveStore.getState().openItem(albumId);
+                  void setDomain('moments', albumId).then(async () => {
                     await useArchiveStore.getState().loadMomentsMonths();
                     await useArchiveStore.getState().applyMomentsFilters('', `${ym}-01`, `${ym}-${lastDay}`);
                   });
@@ -251,6 +252,8 @@ export function App() {
           onOpenChange={open => setExportState(s => ({ ...s, open }))}
         />
         <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />
+        <UpdateDialog />
+        <UpdateToastCard />
         <JobResultDialog />
       </div>
     </MotionConfig>

@@ -3,7 +3,7 @@
  * - 在桌面窗口模式下，前端完全不接触后台鉴权 Token，全部图片走 `archive-media://` 二进制直出；
  * - 浏览器开发模式走 Vite 代理 `/api/...`，同一份源码无缝兼容。
  */
-import type { BackendError, Envelope, Job } from '@/types/archive';
+import type { BackendError, Envelope, Job, UpdateStatus } from '@/types/archive';
 
 interface EmbeddedDesktopHost {
   rpc: <T>(method: string, params: Record<string, unknown>) => Promise<Envelope<T>>;
@@ -11,7 +11,7 @@ interface EmbeddedDesktopHost {
   openPath: (targetPath: string) => Promise<boolean>;
   openExternal: (url: string) => Promise<void>;
   windowAction: (action: 'minimize' | 'toggleMaximize' | 'close') => Promise<void>;
-  subscribeEvents: (listener: (packet: { event: string; data?: Job }) => void) => () => void;
+  subscribeEvents: (listener: (packet: { event: string; data?: Job | UpdateStatus }) => void) => () => void;
 }
 
 interface NativeWebView2Host {
@@ -20,6 +20,9 @@ interface NativeWebView2Host {
   openExternal: (url: string) => Promise<void>;
   setTheme: (dark: boolean) => void;
   windowAction: (action: 'minimize' | 'toggleMaximize' | 'close') => void;
+  reloadApp?: () => void;
+  quitForUpdate?: (scriptPath?: string) => void;
+  supportsHostManagedUpdate?: boolean;
 }
 
 declare global {
@@ -121,7 +124,7 @@ export function buildBinaryMediaUrl(
   return `/api/binary/${endpoint}?${query}`;
 }
 
-export type BackendEventHandler = (packet: { event: string; data?: Job }) => void;
+export type BackendEventHandler = (packet: { event: string; data?: Job | UpdateStatus }) => void;
 
 /** 订阅实时后端任务事件（Tauri Event / 桌面宿主 IPC / 浏览器 SSE）。 */
 export function subscribeBackendEvents(handler: BackendEventHandler): () => void {
@@ -129,7 +132,7 @@ export function subscribeBackendEvents(handler: BackendEventHandler): () => void
     let active = true;
     let unlisten: (() => void) | undefined;
     void import('@tauri-apps/api/event').then(async ({ listen }) => {
-      const dispose = await listen<{ event: string; data?: Job }>('backend-event', event => {
+      const dispose = await listen<{ event: string; data?: Job | UpdateStatus }>('backend-event', event => {
         if (active && event.payload) handler(event.payload);
       });
       if (!active) dispose();
@@ -148,7 +151,7 @@ export function subscribeBackendEvents(handler: BackendEventHandler): () => void
   const source = new EventSource('/api/events');
   const listener = (event: MessageEvent<string>) => {
     try {
-      const parsed = JSON.parse(event.data) as { event: string; data?: Job };
+      const parsed = JSON.parse(event.data) as { event: string; data?: Job | UpdateStatus };
       if (parsed && typeof parsed.event === 'string') handler(parsed);
     } catch {
       // 忽略心跳与非 JSON 帧
@@ -222,4 +225,27 @@ export async function windowAction(action: 'minimize' | 'toggleMaximize' | 'clos
   } else if (isNativeWebView2Runtime()) {
     window.__ARCHIVE_V2_WEBVIEW2__!.windowAction(action);
   }
+}
+
+/** 原地刷新页面使刚激活的前端热更新立即生效。 */
+export function reloadApplication(): void {
+  if (isNativeWebView2Runtime() && typeof window.__ARCHIVE_V2_WEBVIEW2__?.reloadApp === 'function') {
+    window.__ARCHIVE_V2_WEBVIEW2__!.reloadApp!();
+    return;
+  }
+  window.location.reload();
+}
+
+/** 当前桌面宿主是否支持退出释放资源锁后由宿主直接拉起更新器脚本。 */
+export function supportsHostManagedUpdate(): boolean {
+  return Boolean(isNativeWebView2Runtime() && window.__ARCHIVE_V2_WEBVIEW2__?.supportsHostManagedUpdate);
+}
+
+/** 优雅退出桌面宿主以便更新脚本完成完整包替换并自动拉起新版本。 */
+export async function quitForUpdate(scriptPath?: string): Promise<void> {
+  if (isNativeWebView2Runtime() && typeof window.__ARCHIVE_V2_WEBVIEW2__?.quitForUpdate === 'function') {
+    window.__ARCHIVE_V2_WEBVIEW2__!.quitForUpdate!(scriptPath);
+    return;
+  }
+  await windowAction('close');
 }

@@ -5,7 +5,24 @@
  * - 完整支持批量多选与阅读核对分离、隐藏勾选统计与导出任务结果查看。
  */
 import { create } from 'zustand';
-import { ApiFailure, isTerminalJob, openLocalPath, rpc, subscribeBackendEvents } from '@/lib/api';
+import {
+  ApiFailure,
+  isTerminalJob,
+  openExternalUrl,
+  openLocalPath,
+  quitForUpdate,
+  reloadApplication,
+  rpc,
+  subscribeBackendEvents,
+  supportsHostManagedUpdate,
+} from '@/lib/api';
+import {
+  MAX_CACHED_CHAT_MESSAGES,
+  MAX_CACHED_MOMENTS_POSTS,
+  readCache,
+  type ChatReadingReturnSnapshot,
+  type OverviewSnapshotCache,
+} from '@/lib/readCache';
 import type {
   Account,
   ArchiveDomain,
@@ -33,20 +50,11 @@ import type {
   RecordScope,
   Settings,
   ThemeMode,
+  UpdateStatus,
   WechatProcess,
 } from '@/types/archive';
 
-interface ChatReadingSnapshot {
-  conversationId: string;
-  query: string;
-  dateFrom: string;
-  dateTo: string;
-  messages: ChatMessage[];
-  messageTotal: number;
-  nextCursor: string | null;
-  prevCursor: string | null;
-  label: string;
-}
+type ChatReadingSnapshot = ChatReadingReturnSnapshot;
 
 interface MomentsReadingMemory {
   albumId: string;
@@ -64,10 +72,16 @@ interface ArchiveState {
   theme: ThemeMode;
   reducedMotion: boolean;
   autoLoadRemoteThumbs: boolean;
+  autoCheckUpdates: boolean;
   sidebarWidth: number;
   commandOpen: boolean;
   resultDialogJob: Job | null;
   toastMessage: { id: number; text: string } | null;
+
+  // 应用内更新与热更状态
+  updateStatus: UpdateStatus | null;
+  updateDialogOpen: boolean;
+  updateBannerDismissedVersion: string;
 
   // 后台与来源状态
   description: Description | null;
@@ -117,6 +131,8 @@ interface ArchiveState {
   messages: ChatMessage[];
   messageTotal: number;
   messagesLoading: boolean;
+  messagesLoadingOlder: boolean;
+  messagesLoadingNewer: boolean;
   messagesNextCursor: string | null;
   messagesPrevCursor: string | null;
   chatQuery: string;
@@ -126,8 +142,15 @@ interface ArchiveState {
   chatDatesLoading: boolean;
   conversationDetail: ChatConversationDetail | null;
   conversationDetailLoading: boolean;
+  /** 按账号持久化保存的用户本人 sender_username（用于真实模式下将本人消息靠右展示） */
+  selfSenderByAccount: Record<string, string>;
   chatReturnStack: ChatReadingSnapshot[];
-  chatScrollPolicy: { seq: number; mode: 'bottom' | 'top' | 'highlight'; targetId?: string };
+  chatScrollPolicy: {
+    seq: number;
+    mode: 'bottom' | 'top' | 'highlight' | 'anchor-top' | 'restore-scroll';
+    targetId?: string;
+    scrollTop?: number;
+  };
 
   // 导出与设置
   settings: Settings;
@@ -149,8 +172,16 @@ interface ArchiveState {
   setTheme: (theme: ThemeMode) => void;
   setReducedMotion: (reduced: boolean) => void;
   setAutoLoadRemoteThumbs: (enabled: boolean) => void;
+  setAutoCheckUpdates: (enabled: boolean) => void;
   setSidebarWidth: (width: number) => void;
   setCommandOpen: (open: boolean) => void;
+  setUpdateDialogOpen: (open: boolean) => void;
+  dismissUpdateBanner: () => void;
+  checkForUpdates: (force?: boolean, silent?: boolean) => Promise<UpdateStatus | null>;
+  applyUpdate: () => Promise<void>;
+  installAndRestartUpdate: () => Promise<void>;
+  rollbackHotUi: () => Promise<void>;
+  cancelUpdateDownload: () => Promise<void>;
   openResultDialog: (job: Job | null) => void;
   showToast: (text: string) => void;
   bootstrap: () => Promise<() => void>;
@@ -159,13 +190,14 @@ interface ArchiveState {
   setPid: (pid: number) => void;
   connect: () => Promise<void>;
   disconnect: () => Promise<void>;
-  setDomain: (domain: ArchiveDomain) => Promise<void>;
+  setDomain: (domain: ArchiveDomain, preferredItemId?: string) => Promise<void>;
   setChatKind: (kind: ChatListKind) => Promise<void>;
   setChatOrder: (order: ChatListOrder) => Promise<void>;
   refreshList: () => Promise<void>;
   searchList: (query: string) => Promise<void>;
   loadMoreList: () => Promise<void>;
   openItem: (id: string) => Promise<void>;
+  loadOverviewSnapshot: (force?: boolean) => Promise<OverviewSnapshotCache | null>;
 
   // 朋友圈阅读操作
   applyMomentsFilters: (query: string, dateFrom: string, dateTo: string) => Promise<void>;
@@ -176,12 +208,16 @@ interface ArchiveState {
 
   // 聊天阅读操作
   applyChatFilters: (query: string, dateFrom: string, dateTo: string) => Promise<void>;
+  jumpToChatDate: (date: string) => Promise<void>;
+  jumpToChatLatest: () => Promise<void>;
   loadOlderMessages: () => Promise<number>;
-  loadNewerMessages: () => Promise<void>;
+  loadNewerMessages: () => Promise<number>;
   loadChatDates: (month?: string) => Promise<void>;
   loadConversationDetail: () => Promise<void>;
+  setChatSelfSender: (username: string | null, displayName?: string) => void;
   locateChatMessage: (messageId: string, isQuote?: boolean) => Promise<void>;
   returnToPreviousChatPosition: () => void;
+  rememberChatScrollTop: (conversationId: string, scrollTop: number) => void;
   expandChatRecord: (messageId: string) => Promise<string | null>;
   openChatMediaFile: (messageId: string) => Promise<void>;
 
@@ -207,13 +243,42 @@ interface ArchiveState {
 
 const jobWaiters = new Map<string, Set<(job: Job) => void>>();
 const momentsMemory = new Map<string, MomentsReadingMemory>();
+const chatScrollPositions = new Map<string, number>();
+const silentlyCancelledJobIds = new Set<string>();
+const PREEMPTIBLE_JOB_KINDS = new Set([
+  'prepare_conversation',
+  'prepare_moments_album',
+  'prepare_cache',
+  'read',
+]);
 let sourceEpoch = 0;
 let listRequestSeq = 0;
 let momentsRequestSeq = 0;
 let chatRequestSeq = 0;
+let overviewRequestSeq = 0;
 let toastCounter = 0;
 let anchorSeq = 0;
 let chatScrollSeq = 0;
+
+function jobTargetKey(job: Job | null | undefined): string | null {
+  if (!job) return null;
+  const plan = (job.plan || {}) as Record<string, unknown>;
+  if (job.kind === 'read') return `read:${job.domain}`;
+  if (job.kind === 'prepare_cache') {
+    return `prepare_cache:${job.domain}:${String(plan.load_mode || 'on_demand')}`;
+  }
+  if (job.kind === 'prepare_conversation') {
+    const rev = String(plan.cache_revision || '');
+    const convId = String(plan.conversation_id || '');
+    return rev && convId ? `prepare_conversation:${rev}:${convId}` : null;
+  }
+  if (job.kind === 'prepare_moments_album') {
+    const rev = String(plan.preview_revision || '');
+    const albumId = String(plan.album_id || '');
+    return rev && albumId ? `prepare_moments_album:${rev}:${albumId}` : null;
+  }
+  return null;
+}
 
 function notifyJobWaiters(job: Job) {
   const listeners = jobWaiters.get(job.id);
@@ -247,11 +312,15 @@ async function waitForJobTerminal(initial: Job): Promise<Job> {
     pollTimer = setInterval(async () => {
       try {
         const latest = await rpc<Job>('get_job', { job_id: initial.id });
+        const silent = silentlyCancelledJobIds.has(latest.id);
         useArchiveStore.setState(s => ({
           activeJob: isTerminalJob(latest) ? (s.activeJob?.id === latest.id ? null : s.activeJob) : latest,
-          lastFinishedJob: isTerminalJob(latest) ? latest : s.lastFinishedJob,
+          lastFinishedJob: isTerminalJob(latest) && !silent ? latest : s.lastFinishedJob,
         }));
-        if (isTerminalJob(latest)) finish(latest);
+        if (isTerminalJob(latest)) {
+          silentlyCancelledJobIds.delete(latest.id);
+          finish(latest);
+        }
       } catch (err) {
         if (!done) {
           done = true;
@@ -259,7 +328,7 @@ async function waitForJobTerminal(initial: Job): Promise<Job> {
           reject(err);
         }
       }
-    }, 2000);
+    }, 350);
   });
 }
 
@@ -302,20 +371,245 @@ function loadSavedAutoLoadThumbs(): boolean {
   }
 }
 
+function loadSavedAutoCheckUpdates(): boolean {
+  try {
+    return localStorage.getItem('wechat-archive-v2-auto-check-updates') !== '0';
+  } catch {
+    return true;
+  }
+}
+
+const SELF_SENDERS_STORAGE_KEY = 'wechat-archive-v2-self-senders';
+
+function loadSavedSelfSenders(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(SELF_SENDERS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const clean: Record<string, string> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof key === 'string' && typeof val === 'string' && key && val) {
+        clean[key] = val;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveSelfSenders(map: Record<string, string>): void {
+  try {
+    localStorage.setItem(SELF_SENDERS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    /* 忽略本地存储空间受限等异常 */
+  }
+}
+
 export const useArchiveStore = create<ArchiveState>((set, get) => {
   function requireBinding() {
     const status = get().status;
     if (!status?.connected) throw new ApiFailure({ code: 'not_connected', message: '请先连接微信账号。' });
+    readCache.syncScope(status.account_id, status.source_generation);
     return { account_id: status.account_id, source_generation: status.source_generation };
   }
 
-  async function loadCurrentDomainList(query = get().listQuery, offset = 0, append = false) {
+  /** 将当前正在阅读的聊天会话或朋友圈相册现场写入多级内存缓存，便于切回时零请求秒恢复。 */
+  function saveCurrentReadingSnapshot() {
+    const s = get();
+    if (!s.status?.connected) return;
+    readCache.syncScope(s.status.account_id, s.status.source_generation);
+
+    if (s.chatRevision && s.activeConversation && !s.messagesLoading && s.messages.length > 0) {
+      const convKey = readCache.chatConvKey(s.chatRevision, s.activeConversation.id);
+      if (s.messages.length <= MAX_CACHED_CHAT_MESSAGES) {
+        readCache.chatSessions.set(convKey, {
+          conversation: s.activeConversation,
+          messages: s.messages,
+          messageTotal: s.messageTotal,
+          nextCursor: s.messagesNextCursor,
+          prevCursor: s.messagesPrevCursor,
+          query: s.chatQuery,
+          dateFrom: s.chatDateFrom,
+          dateTo: s.chatDateTo,
+          returnStack: s.chatReturnStack,
+          scrollTop: chatScrollPositions.get(convKey) ?? null,
+        });
+      }
+    }
+
+    if (s.momentsRevision && s.momentsAlbum && !s.momentsLoading && s.momentsPosts.length > 0) {
+      const albumKey = readCache.momentsAlbumKey(s.momentsRevision, s.momentsAlbum.id);
+      if (s.momentsPosts.length <= MAX_CACHED_MOMENTS_POSTS) {
+        const mem = momentsMemory.get(s.momentsAlbum.id);
+        readCache.momentsAlbums.set(albumKey, {
+          album: s.momentsAlbum,
+          posts: s.momentsPosts,
+          total: s.momentsTotal,
+          nextCursor: s.momentsNextCursor,
+          prevCursor: s.momentsPrevCursor,
+          query: s.momentsQuery,
+          dateFrom: s.momentsDateFrom,
+          dateTo: s.momentsDateTo,
+          anchorPostId: mem && mem.revision === s.momentsRevision ? mem.anchorPostId : null,
+        });
+      }
+    }
+  }
+
+  /**
+   * 静默抢占旧的只读准备任务：
+   * 当用户快速切换会话/相册/Tab 时，若后台正在执行另一个可安全中断的只读准备任务
+   * （如 prepare_conversation / prepare_moments_album / prepare_cache / read），
+   * 先自动取消并等待其收尾，彻底避免向用户弹出「当前任务尚未结束」报错；
+   * 若后台运行的是导出或连接任务，则不强行打断，返回 false 由上层友好提示。
+   */
+  async function preemptOldReadJobIfPossible(
+    targetKey: string | null,
+    candidateJob: Job | null | undefined,
+    isStale: () => boolean,
+  ): Promise<'proceed' | 'stale' | 'blocked_export'> {
+    if (!candidateJob || isTerminalJob(candidateJob)) return 'proceed';
+    if (targetKey && jobTargetKey(candidateJob) === targetKey && !candidateJob.cancel_requested) {
+      return 'proceed';
+    }
+    if (!PREEMPTIBLE_JOB_KINDS.has(candidateJob.kind)) {
+      return 'blocked_export';
+    }
+    silentlyCancelledJobIds.add(candidateJob.id);
+    try {
+      await rpc<Job>('cancel', { job_id: candidateJob.id });
+    } catch {
+      // 任务可能刚好已结束，继续等待终态即可
+    }
+    try {
+      await waitForJobTerminal(candidateJob);
+    } catch {
+      // 忽略旧任务终态查询异常
+    } finally {
+      silentlyCancelledJobIds.delete(candidateJob.id);
+    }
+    return isStale() ? 'stale' : 'proceed';
+  }
+
+  /** 统一执行需要后端任务槽位的只读准备调用：自动处理旧准备任务抢占与瞬时 busy 重试。 */
+  async function runPreemptiblePrepRpc<T>(
+    targetKey: string | null,
+    invoke: () => Promise<T>,
+    isStale: () => boolean,
+  ): Promise<T | null> {
+    const initialCheck = await preemptOldReadJobIfPossible(targetKey, get().activeJob, isStale);
+    if (initialCheck === 'stale') return null;
+    if (initialCheck === 'blocked_export') {
+      throw new ApiFailure({
+        code: 'export_in_progress',
+        message: '正在执行导出或连接任务；已加载过的内容可直接浏览，新条目请等待当前任务完成后读取。',
+      });
+    }
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (isStale()) return null;
+      try {
+        return await invoke();
+      } catch (err) {
+        if (!(err instanceof ApiFailure) || err.code !== 'busy') {
+          throw err;
+        }
+        // 向后端拉取权威 active_job，判断能否安全抢占或等待收尾
+        let serverJob: Job | null = null;
+        try {
+          const latestStatus = await rpc<BackendStatus>('status');
+          serverJob = latestStatus.active_job && !isTerminalJob(latestStatus.active_job)
+            ? latestStatus.active_job
+            : null;
+          set({ activeJob: serverJob });
+        } catch {
+          serverJob = get().activeJob;
+        }
+        if (isStale()) return null;
+        if (!serverJob) {
+          // 旧任务刚好在这一瞬间收尾，短停后重试
+          await new Promise(resolve => setTimeout(resolve, 60));
+          continue;
+        }
+        if (targetKey && jobTargetKey(serverJob) === targetKey && !serverJob.cancel_requested) {
+          await waitForJobTerminal(serverJob);
+          continue;
+        }
+        const decision = await preemptOldReadJobIfPossible(targetKey, serverJob, isStale);
+        if (decision === 'stale') return null;
+        if (decision === 'blocked_export') {
+          throw new ApiFailure({
+            code: 'export_in_progress',
+            message: '正在执行导出或连接任务；已加载过的内容可直接浏览，新条目请等待当前任务完成后读取。',
+          });
+        }
+      }
+    }
+    throw new ApiFailure({ code: 'busy', message: '后台正在处理上一次切换，请稍后再试。' });
+  }
+
+  async function loadCurrentDomainList(
+    query = get().listQuery,
+    offset = 0,
+    append = false,
+    preferredItemId?: string,
+  ) {
     const captured = sourceEpoch;
     const reqSeq = ++listRequestSeq;
     const status = get().status;
     if (!status?.connected) return;
+    readCache.syncScope(status.account_id, status.source_generation);
     const binding = { account_id: status.account_id, source_generation: status.source_generation };
     const domain = get().domain;
+    const isStale = () => captured !== sourceEpoch || reqSeq !== listRequestSeq || get().domain !== domain;
+
+    // 首屏无偏移加载优先命中客户端多级目录缓存，切 Tab 或切回原筛选零请求秒恢复
+    if (!append && offset === 0) {
+      if (domain === 'moments' && get().momentsRevision) {
+        const cached = readCache.momentsLists.get(readCache.momentsListKey(get().momentsRevision, query));
+        if (cached) {
+          set({
+            items: cached.items,
+            total: cached.total,
+            listLoaded: true,
+            listLoading: false,
+            nextOffset: cached.nextOffset,
+            error: null,
+          });
+          const desiredId = preferredItemId
+            || (get().lastAlbumId && cached.items.some(i => i.id === get().lastAlbumId) ? get().lastAlbumId : cached.items[0]?.id);
+          if (desiredId && get().currentItemId !== desiredId) {
+            void get().openItem(desiredId);
+          }
+          return;
+        }
+      } else if (domain === 'chat' && get().chatRevision) {
+        const cached = readCache.chatLists.get(
+          readCache.chatListKey(get().chatRevision, get().chatKind, get().chatOrder, query),
+        );
+        if (cached) {
+          set({
+            items: cached.items,
+            total: cached.total,
+            listLoaded: true,
+            listLoading: false,
+            nextOffset: cached.nextOffset,
+            error: null,
+          });
+          const desiredId = preferredItemId
+            || (get().lastConversationId && cached.items.some(i => i.id === get().lastConversationId)
+              ? get().lastConversationId
+              : cached.items[0]?.id);
+          if (desiredId && get().currentItemId !== desiredId) {
+            void get().openItem(desiredId);
+          }
+          return;
+        }
+      }
+    }
+
     set({ listLoading: true, error: null });
 
     try {
@@ -328,45 +622,72 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
         }>('list', { ...binding, domain: 'moments', offset, limit: 120, query });
 
         if (!listing.loaded && offset === 0 && !query) {
-          const readJob = await rpc<Job>('start_job', { ...binding, domain: 'moments', action: 'read' });
+          const readJob = await runPreemptiblePrepRpc(
+            'read:moments',
+            () => rpc<Job>('start_job', { ...binding, domain: 'moments', action: 'read' }),
+            isStale,
+          );
+          if (!readJob || isStale()) return;
           set({ activeJob: readJob, islandDismissed: false });
           const finished = await waitForJobTerminal(readJob);
-          if (captured !== sourceEpoch || reqSeq !== listRequestSeq) return;
+          if (isStale()) return;
+          if (finished.state === 'cancelled') return;
           if (finished.state === 'failed') {
             throw new ApiFailure(finished.error || { code: 'read_failed', message: '读取朋友圈目录失败。' });
           }
           listing = await rpc('list', { ...binding, domain: 'moments', offset: 0, limit: 120, query });
         }
-        if (captured !== sourceEpoch || reqSeq !== listRequestSeq || get().domain !== 'moments') return;
+        if (isStale()) return;
         const merged = append ? [...get().items, ...listing.items] : listing.items;
         const nextRevision = listing.preview_revision || get().momentsRevision;
+        const nextOffset = merged.length < listing.total ? merged.length : null;
+        if (nextRevision) {
+          readCache.momentsLists.set(readCache.momentsListKey(nextRevision, query), {
+            items: merged,
+            total: listing.total,
+            nextOffset,
+            revision: nextRevision,
+          });
+        }
         set({
           items: merged,
           total: listing.total,
           listLoaded: true,
           listLoading: false,
-          nextOffset: merged.length < listing.total ? merged.length : null,
+          nextOffset,
           momentsRevision: nextRevision,
         });
-        if (!append && !get().currentItemId && merged.length > 0) {
-          const rememberedId = get().lastAlbumId;
-          const targetId = rememberedId && merged.some(i => i.id === rememberedId) ? rememberedId : merged[0].id;
-          void get().openItem(targetId);
+        if (!append && merged.length > 0) {
+          const targetId = preferredItemId
+            || (get().currentItemId && merged.some(i => i.id === get().currentItemId) ? get().currentItemId : null)
+            || (get().lastAlbumId && merged.some(i => i.id === get().lastAlbumId) ? get().lastAlbumId : merged[0].id);
+          if (targetId && get().currentItemId !== targetId) {
+            void get().openItem(targetId);
+          }
         }
       } else {
-        let chatStatus = await rpc<BackendStatus['chat_cache']>('chat.status', binding);
-        if (!chatStatus.ready || !chatStatus.cache_revision) {
-          const prepJob = await rpc<Job>('chat.prepare_cache', { ...binding, load_mode: 'on_demand' });
-          set({ activeJob: prepJob, islandDismissed: false });
-          const finished = await waitForJobTerminal(prepJob);
-          if (captured !== sourceEpoch || reqSeq !== listRequestSeq) return;
-          if (finished.state === 'failed') {
-            throw new ApiFailure(finished.error || { code: 'chat_prepare_failed', message: '准备聊天目录失败。' });
+        let revision = get().chatRevision;
+        if (!revision) {
+          let chatStatus = await rpc<BackendStatus['chat_cache']>('chat.status', binding);
+          if (!chatStatus.ready || !chatStatus.cache_revision) {
+            const prepJob = await runPreemptiblePrepRpc(
+              'prepare_cache:chat:on_demand',
+              () => rpc<Job>('chat.prepare_cache', { ...binding, load_mode: 'on_demand' }),
+              isStale,
+            );
+            if (!prepJob || isStale()) return;
+            set({ activeJob: prepJob, islandDismissed: false });
+            const finished = await waitForJobTerminal(prepJob);
+            if (isStale()) return;
+            if (finished.state === 'cancelled') return;
+            if (finished.state === 'failed') {
+              throw new ApiFailure(finished.error || { code: 'chat_prepare_failed', message: '准备聊天目录失败。' });
+            }
+            chatStatus = await rpc<BackendStatus['chat_cache']>('chat.status', binding);
           }
-          chatStatus = await rpc<BackendStatus['chat_cache']>('chat.status', binding);
+          if (isStale()) return;
+          revision = chatStatus.cache_revision || '';
         }
-        if (captured !== sourceEpoch || reqSeq !== listRequestSeq || get().domain !== 'chat') return;
-        const revision = chatStatus.cache_revision || '';
         const page = await rpc<{
           items: ChatConversation[];
           total: number;
@@ -380,8 +701,19 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
           offset,
           limit: 120,
         });
-        if (captured !== sourceEpoch || reqSeq !== listRequestSeq || get().domain !== 'chat') return;
+        if (isStale()) return;
         const merged = append ? [...get().items, ...page.items] : page.items;
+        if (revision) {
+          readCache.chatLists.set(
+            readCache.chatListKey(revision, get().chatKind, get().chatOrder, query),
+            {
+              items: merged,
+              total: page.total,
+              nextOffset: page.next_offset,
+              revision,
+            },
+          );
+        }
         set({
           chatRevision: revision,
           items: merged,
@@ -390,10 +722,15 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
           listLoading: false,
           nextOffset: page.next_offset,
         });
-        if (!append && !get().currentItemId && merged.length > 0) {
-          const rememberedId = get().lastConversationId;
-          const targetId = rememberedId && merged.some(i => i.id === rememberedId) ? rememberedId : merged[0].id;
-          void get().openItem(targetId);
+        if (!append && merged.length > 0) {
+          const targetId = preferredItemId
+            || (get().currentItemId && merged.some(i => i.id === get().currentItemId) ? get().currentItemId : null)
+            || (get().lastConversationId && merged.some(i => i.id === get().lastConversationId)
+              ? get().lastConversationId
+              : merged[0].id);
+          if (targetId && get().currentItemId !== targetId) {
+            void get().openItem(targetId);
+          }
         }
       }
     } catch (err) {
@@ -409,10 +746,15 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
     theme: loadSavedTheme(),
     reducedMotion: loadSavedReducedMotion(),
     autoLoadRemoteThumbs: loadSavedAutoLoadThumbs(),
+    autoCheckUpdates: loadSavedAutoCheckUpdates(),
     sidebarWidth: loadSavedSidebarWidth(),
     commandOpen: false,
     resultDialogJob: null,
     toastMessage: null,
+
+    updateStatus: null,
+    updateDialogOpen: false,
+    updateBannerDismissedVersion: '',
 
     description: null,
     status: null,
@@ -457,6 +799,8 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
     messages: [],
     messageTotal: 0,
     messagesLoading: false,
+    messagesLoadingOlder: false,
+    messagesLoadingNewer: false,
     messagesNextCursor: null,
     messagesPrevCursor: null,
     chatQuery: '',
@@ -466,6 +810,7 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
     chatDatesLoading: false,
     conversationDetail: null,
     conversationDetailLoading: false,
+    selfSenderByAccount: loadSavedSelfSenders(),
     chatReturnStack: [],
     chatScrollPolicy: { seq: 0, mode: 'bottom' },
 
@@ -497,6 +842,110 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       set({ autoLoadRemoteThumbs });
     },
 
+    setAutoCheckUpdates(autoCheckUpdates) {
+      try { localStorage.setItem('wechat-archive-v2-auto-check-updates', autoCheckUpdates ? '1' : '0'); } catch { /* 忽略 */ }
+      set({ autoCheckUpdates });
+    },
+
+    setUpdateDialogOpen(updateDialogOpen) {
+      set({ updateDialogOpen });
+    },
+
+    dismissUpdateBanner() {
+      const ver = get().updateStatus?.latest?.version || get().updateStatus?.staged_version || 'dismissed';
+      set({ updateBannerDismissedVersion: ver });
+    },
+
+    async checkForUpdates(force = true, silent = false) {
+      try {
+        const result = await rpc<UpdateStatus>('update.check', { force });
+        set({ updateStatus: result });
+        if (result.has_update && result.latest?.version) {
+          // 无论手动检查还是启动自动检查，检测到新版本均自动弹出更新内容提示弹窗
+          const dismissed = get().updateBannerDismissedVersion;
+          if (!silent || dismissed !== result.latest.version) {
+            set({ updateDialogOpen: true });
+          }
+        } else if (!silent) {
+          if (result.state === 'error' && result.error?.message) {
+            get().showToast(result.error.message);
+          } else if (result.state === 'up_to_date') {
+            get().showToast(result.message || `当前已是最新版本 v${result.effective_version}`);
+          }
+        }
+        return result;
+      } catch (err) {
+        if (!silent) get().showToast(toBackendError(err).message);
+        return null;
+      }
+    },
+
+    async applyUpdate() {
+      const current = get().updateStatus;
+      if (current?.update_mode === 'manual' && current.latest?.release_url) {
+        await openExternalUrl(current.latest.release_url);
+        return;
+      }
+      try {
+        const updated = await rpc<UpdateStatus>('update.apply');
+        set({ updateStatus: updated });
+      } catch (err) {
+        get().showToast(toBackendError(err).message);
+      }
+    },
+
+    async installAndRestartUpdate() {
+      const current = get().updateStatus;
+      if (!current) return;
+      if (current.state === 'ready_reload') {
+        reloadApplication();
+        return;
+      }
+      if (current.state === 'ready_restart') {
+        try {
+          const hostManaged = supportsHostManagedUpdate();
+          const res = await rpc<{
+            scheduled: boolean;
+            host_managed?: boolean;
+            script_path?: string;
+            manual_dir?: string;
+            message?: string;
+          }>('update.install_restart', { host_managed: hostManaged });
+          if (res.scheduled) {
+            get().showToast(res.message || '正在安装更新并自动重启…');
+            setTimeout(() => {
+              void quitForUpdate(res.host_managed ? res.script_path : undefined);
+            }, 150);
+          } else if (res.manual_dir) {
+            get().showToast(res.message || '已打开升级包目录，请手动覆盖后重启');
+            await openLocalPath(res.manual_dir);
+          }
+        } catch (err) {
+          get().showToast(toBackendError(err).message);
+        }
+      }
+    },
+
+    async rollbackHotUi() {
+      try {
+        const updated = await rpc<UpdateStatus>('update.rollback_ui');
+        set({ updateStatus: updated });
+        get().showToast('已恢复随包内置界面，正在刷新…');
+        setTimeout(() => reloadApplication(), 350);
+      } catch (err) {
+        get().showToast(toBackendError(err).message);
+      }
+    },
+
+    async cancelUpdateDownload() {
+      try {
+        const updated = await rpc<UpdateStatus>('update.cancel');
+        set({ updateStatus: updated });
+      } catch {
+        // 忽略取消异常
+      }
+    },
+
     setSidebarWidth(width) {
       const clamped = Math.max(220, Math.min(420, Math.round(width)));
       try { localStorage.setItem('wechat-archive-v2-sidebar-width', String(clamped)); } catch { /* 忽略 */ }
@@ -523,32 +972,46 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       set({ initializing: true, error: null });
       const unsubscribe = subscribeBackendEvents(packet => {
         if (packet.event === 'job' && packet.data) {
-          const job = packet.data;
+          const job = packet.data as Job;
           const terminal = isTerminalJob(job);
+          const silent = silentlyCancelledJobIds.has(job.id);
           set(s => ({
             activeJob: terminal ? (s.activeJob?.id === job.id ? null : s.activeJob) : job,
-            lastFinishedJob: terminal ? job : s.lastFinishedJob,
-            islandDismissed: terminal ? false : s.islandDismissed,
+            lastFinishedJob: terminal && !silent ? job : s.lastFinishedJob,
+            islandDismissed: terminal && !silent ? false : s.islandDismissed,
           }));
+          if (terminal) silentlyCancelledJobIds.delete(job.id);
           notifyJobWaiters(job);
+        } else if (packet.event === 'update' && packet.data) {
+          set({ updateStatus: packet.data as UpdateStatus });
         }
       });
 
+      let updateTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const [description, status] = await Promise.all([
+        const [description, status, updateStatus] = await Promise.all([
           rpc<Description>('describe'),
           rpc<BackendStatus>('status'),
+          rpc<UpdateStatus>('update.status').catch(() => null),
         ]);
         set({
           ready: true,
           initializing: false,
           description,
           status,
+          updateStatus,
           accountId: status.account_id || '',
           pid: status.pid || 0,
           settings: status.settings || description.settings,
           activeJob: status.active_job && !isTerminalJob(status.active_job) ? status.active_job : null,
         });
+
+        // 每次正常启动默认检查仓库 CHANGELOG.md 最新版本，有更新时自动弹出更新内容提示弹窗
+        if (!description.demo && get().autoCheckUpdates) {
+          updateTimer = setTimeout(() => {
+            void get().checkForUpdates(true, true);
+          }, 800);
+        }
 
         if (status.connected) {
           await loadCurrentDomainList('', 0, false);
@@ -558,7 +1021,10 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       } catch (err) {
         set({ ready: false, initializing: false, error: toBackendError(err) });
       }
-      return unsubscribe;
+      return () => {
+        if (updateTimer) clearTimeout(updateTimer);
+        unsubscribe();
+      };
     },
 
     async discover() {
@@ -602,6 +1068,8 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       }
       sourceEpoch += 1;
       momentsMemory.clear();
+      chatScrollPositions.clear();
+      readCache.clearAll();
       const captured = sourceEpoch;
       set({ error: null, islandDismissed: false });
       try {
@@ -642,6 +1110,8 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
     async disconnect() {
       sourceEpoch += 1;
       momentsMemory.clear();
+      chatScrollPositions.clear();
+      readCache.clearAll();
       set({ error: null });
       try {
         const status = await rpc<BackendStatus>('disconnect');
@@ -672,22 +1142,35 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       }
     },
 
-    async setDomain(domain) {
-      if (domain === get().domain) return;
+    async setDomain(domain, preferredItemId) {
+      if (domain === get().domain) {
+        if (preferredItemId && get().currentItemId !== preferredItemId) {
+          await get().openItem(preferredItemId);
+        }
+        return;
+      }
+      // 离开当前域前保存正在阅读的会话/相册快照，切回来零请求瞬时恢复
+      saveCurrentReadingSnapshot();
+      const cachedRevision = domain === 'moments' ? get().momentsRevision : get().chatRevision;
+      const cachedList = cachedRevision
+        ? domain === 'moments'
+          ? readCache.momentsLists.get(readCache.momentsListKey(cachedRevision, ''))
+          : readCache.chatLists.get(readCache.chatListKey(cachedRevision, get().chatKind, get().chatOrder, ''))
+        : undefined;
       set({
         domain,
-        items: [],
-        total: 0,
+        items: cachedList ? cachedList.items : [],
+        total: cachedList ? cachedList.total : 0,
         listQuery: '',
-        listLoaded: false,
-        nextOffset: null,
+        listLoaded: Boolean(cachedList),
+        nextOffset: cachedList ? cachedList.nextOffset : null,
         currentItemId: null,
         batchMode: false,
         selectedMap: {},
         error: null,
       });
       if (get().status?.connected) {
-        await loadCurrentDomainList('', 0, false);
+        await loadCurrentDomainList('', 0, false, preferredItemId);
       }
     },
 
@@ -711,17 +1194,39 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       const status = get().status;
       if (!status?.connected) return;
       const binding = requireBinding();
-      if (get().domain === 'moments') {
-        momentsMemory.clear();
-        const readJob = await rpc<Job>('start_job', { ...binding, domain: 'moments', action: 'read' });
-        set({ activeJob: readJob, islandDismissed: false });
-        await waitForJobTerminal(readJob);
-      } else {
-        const prepJob = await rpc<Job>('chat.prepare_cache', { ...binding, load_mode: 'on_demand' });
-        set({ activeJob: prepJob, islandDismissed: false });
-        await waitForJobTerminal(prepJob);
+      const captured = sourceEpoch;
+      const domain = get().domain;
+      const isStale = () => captured !== sourceEpoch || get().domain !== domain;
+      try {
+        if (domain === 'moments') {
+          momentsMemory.clear();
+          readCache.clearMoments();
+          const readJob = await runPreemptiblePrepRpc(
+            'read:moments',
+            () => rpc<Job>('start_job', { ...binding, domain: 'moments', action: 'read' }),
+            isStale,
+          );
+          if (!readJob || isStale()) return;
+          set({ activeJob: readJob, islandDismissed: false, momentsRevision: '' });
+          const finished = await waitForJobTerminal(readJob);
+          if (isStale() || finished.state === 'cancelled') return;
+        } else {
+          chatScrollPositions.clear();
+          readCache.clearChat();
+          const prepJob = await runPreemptiblePrepRpc(
+            'prepare_cache:chat:on_demand',
+            () => rpc<Job>('chat.prepare_cache', { ...binding, load_mode: 'on_demand' }),
+            isStale,
+          );
+          if (!prepJob || isStale()) return;
+          set({ activeJob: prepJob, islandDismissed: false, chatRevision: '' });
+          const finished = await waitForJobTerminal(prepJob);
+          if (isStale() || finished.state === 'cancelled') return;
+        }
+        await loadCurrentDomainList(get().listQuery, 0, false);
+      } catch (err) {
+        if (!isStale()) set({ error: toBackendError(err) });
       }
-      await loadCurrentDomainList(get().listQuery, 0, false);
     },
 
     async searchList(query) {
@@ -739,30 +1244,93 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       const captured = sourceEpoch;
       const binding = requireBinding();
       const domain = get().domain;
+
+      // 重复点击当前已打开且未在加载中的同一相册/会话，直接免重复请求
+      if (
+        get().currentItemId === id
+        && ((domain === 'chat' && get().activeConversation?.id === id && !get().messagesLoading)
+          || (domain === 'moments' && get().momentsAlbum?.id === id && !get().momentsLoading))
+      ) {
+        return;
+      }
+
+      // 切走前保存上一个会话/相册的阅读快照
+      saveCurrentReadingSnapshot();
       set({ currentItemId: id, error: null });
 
       if (domain === 'moments') {
         const reqSeq = ++momentsRequestSeq;
+        const isStale = () => captured !== sourceEpoch || reqSeq !== momentsRequestSeq || get().currentItemId !== id;
+        const currentRev = get().momentsRevision;
+
+        // 命中朋友圈相册阅读缓存，0 RPC 瞬时恢复
+        if (currentRev) {
+          const albumKey = readCache.momentsAlbumKey(currentRev, id);
+          const cachedSnap = readCache.momentsAlbums.get(albumKey);
+          if (cachedSnap) {
+            set({
+              lastAlbumId: id,
+              momentsAlbum: cachedSnap.album,
+              momentsPosts: cachedSnap.posts,
+              momentsTotal: cachedSnap.total,
+              momentsNextCursor: cachedSnap.nextCursor,
+              momentsPrevCursor: cachedSnap.prevCursor,
+              momentsQuery: cachedSnap.query,
+              momentsDateFrom: cachedSnap.dateFrom,
+              momentsDateTo: cachedSnap.dateTo,
+              momentsMonths: readCache.momentsMonths.get(albumKey) || null,
+              momentsAnchorTarget: { seq: ++anchorSeq, postId: cachedSnap.anchorPostId },
+              momentsError: null,
+              momentsLoading: false,
+            });
+            return;
+          }
+        }
+
         const saved = momentsMemory.get(id);
         set({
           lastAlbumId: id,
           momentsLoading: true,
           momentsError: null,
-          momentsMonths: null,
+          momentsMonths: currentRev ? readCache.momentsMonths.get(readCache.momentsAlbumKey(currentRev, id)) || null : null,
         });
         try {
-          const prep = await rpc<{
-            ready: boolean;
-            preview_revision: string;
-            album: MomentsAlbum;
-            job: Job | null;
-          }>('moments.prepare_album', { ...binding, album_id: id });
-          if (prep.job) {
-            set({ activeJob: prep.job, islandDismissed: false });
-            await waitForJobTerminal(prep.job);
+          let revision = currentRev;
+          let albumMeta: MomentsAlbum | undefined = revision
+            ? readCache.preparedAlbums.get(readCache.momentsAlbumKey(revision, id))
+            : undefined;
+
+          if (!albumMeta) {
+            const prep = await runPreemptiblePrepRpc(
+              revision ? `prepare_moments_album:${revision}:${id}` : null,
+              () => rpc<{
+                ready: boolean;
+                preview_revision: string;
+                album: MomentsAlbum;
+                job: Job | null;
+              }>('moments.prepare_album', { ...binding, album_id: id }),
+              isStale,
+            );
+            if (!prep || isStale()) return;
+            if (prep.job) {
+              set({ activeJob: prep.job, islandDismissed: false });
+              const finished = await waitForJobTerminal(prep.job);
+              if (isStale()) return;
+              if (finished.state === 'cancelled') {
+                set({ momentsLoading: false });
+                return;
+              }
+              if (finished.state === 'failed') {
+                throw new ApiFailure(finished.error || { code: 'prepare_failed', message: '准备朋友圈相册失败。' });
+              }
+            }
+            revision = prep.preview_revision || revision;
+            albumMeta = prep.album;
+            if (revision) {
+              readCache.preparedAlbums.set(readCache.momentsAlbumKey(revision, id), albumMeta);
+            }
           }
-          if (captured !== sourceEpoch || reqSeq !== momentsRequestSeq || get().currentItemId !== id) return;
-          const revision = prep.preview_revision || get().momentsRevision;
+          if (isStale()) return;
 
           // 若存在同 revision 下的阅读位置记忆，使用 anchor_id 恢复上次阅读位置
           const validMemory = saved && saved.revision === revision ? saved : null;
@@ -790,10 +1358,23 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
             }
           }
 
-          if (captured !== sourceEpoch || reqSeq !== momentsRequestSeq || get().currentItemId !== id) return;
+          if (isStale()) return;
+          if (revision && page.items.length <= MAX_CACHED_MOMENTS_POSTS) {
+            readCache.momentsAlbums.set(readCache.momentsAlbumKey(revision, id), {
+              album: albumMeta,
+              posts: page.items,
+              total: page.total,
+              nextCursor: page.next_cursor,
+              prevCursor: page.previous_cursor || null,
+              query: validMemory?.query || '',
+              dateFrom: validMemory?.dateFrom || '',
+              dateTo: validMemory?.dateTo || '',
+              anchorPostId: validMemory?.anchorPostId || null,
+            });
+          }
           set({
             momentsRevision: revision,
-            momentsAlbum: prep.album,
+            momentsAlbum: albumMeta,
             momentsPosts: page.items,
             momentsTotal: page.total,
             momentsNextCursor: page.next_cursor,
@@ -805,38 +1386,104 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
             momentsLoading: false,
           });
         } catch (err) {
-          if (captured === sourceEpoch && reqSeq === momentsRequestSeq && get().currentItemId === id) {
+          if (!isStale()) {
             set({ momentsLoading: false, momentsError: toBackendError(err) });
           }
         }
       } else {
         const reqSeq = ++chatRequestSeq;
+        const isStale = () => captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().currentItemId !== id;
+        const cacheRevision = get().chatRevision;
+        const convKey = cacheRevision ? readCache.chatConvKey(cacheRevision, id) : '';
+
+        // 命中聊天会话阅读快照缓存，0 RPC 瞬时恢复消息流、滚动位置、日历与会话详情
+        if (convKey) {
+          const cachedSnap = readCache.chatSessions.get(convKey);
+          if (cachedSnap) {
+            const cachedLatestDates = readCache.chatDates.get(readCache.chatDatesKey(cacheRevision, id));
+            const cachedDetail = readCache.chatDetails.get(convKey);
+            set({
+              lastConversationId: id,
+              activeConversation: cachedSnap.conversation,
+              messages: cachedSnap.messages,
+              messageTotal: cachedSnap.messageTotal,
+              messagesNextCursor: cachedSnap.nextCursor,
+              messagesPrevCursor: cachedSnap.prevCursor,
+              chatQuery: cachedSnap.query,
+              chatDateFrom: cachedSnap.dateFrom,
+              chatDateTo: cachedSnap.dateTo,
+              chatDates: cachedLatestDates || null,
+              chatDatesLoading: false,
+              conversationDetail: cachedDetail || null,
+              conversationDetailLoading: false,
+              chatReturnStack: cachedSnap.returnStack,
+              chatScrollPolicy:
+                cachedSnap.scrollTop !== null
+                  ? { seq: ++chatScrollSeq, mode: 'restore-scroll', scrollTop: cachedSnap.scrollTop }
+                  : { seq: ++chatScrollSeq, mode: 'bottom' },
+              messagesLoading: false,
+              messagesLoadingOlder: false,
+              messagesLoadingNewer: false,
+            });
+            return;
+          }
+        }
+
         set({
           lastConversationId: id,
           messagesLoading: true,
+          messagesLoadingOlder: false,
+          messagesLoadingNewer: false,
           chatQuery: '',
           chatDateFrom: '',
           chatDateTo: '',
-          chatDates: null,
-          conversationDetail: null,
+          chatDates: cacheRevision ? readCache.chatDates.get(readCache.chatDatesKey(cacheRevision, id)) || null : null,
+          conversationDetail: convKey ? readCache.chatDetails.get(convKey) || null : null,
           chatReturnStack: [],
         });
         try {
-          const cacheRevision = get().chatRevision;
-          const prep = await rpc<{
-            ready: boolean;
-            conversation: ChatConversation;
-            job: Job | null;
-          }>('chat.prepare_conversation', {
-            ...binding,
-            cache_revision: cacheRevision,
-            conversation_id: id,
-          });
-          if (prep.job) {
-            set({ activeJob: prep.job, islandDismissed: false });
-            await waitForJobTerminal(prep.job);
+          let conversationMeta = convKey ? readCache.preparedConversations.get(convKey) : undefined;
+          if (!conversationMeta) {
+            const prep = await runPreemptiblePrepRpc(
+              cacheRevision ? `prepare_conversation:${cacheRevision}:${id}` : null,
+              () => rpc<{
+                ready: boolean;
+                conversation: ChatConversation;
+                job: Job | null;
+              }>('chat.prepare_conversation', {
+                ...binding,
+                cache_revision: cacheRevision,
+                conversation_id: id,
+              }),
+              isStale,
+            );
+            if (!prep || isStale()) return;
+            if (prep.job) {
+              set({ activeJob: prep.job, islandDismissed: false });
+              const finished = await waitForJobTerminal(prep.job);
+              if (isStale()) return;
+              if (finished.state === 'cancelled') {
+                set({ messagesLoading: false });
+                return;
+              }
+              if (finished.state === 'failed') {
+                throw new ApiFailure(finished.error || { code: 'prepare_failed', message: '读取所选会话失败。' });
+              }
+              const resultCount = (finished.result as Record<string, unknown> | null)?.message_count;
+              conversationMeta = {
+                ...prep.conversation,
+                records_ready: true,
+                counts_exact: true,
+                ...(typeof resultCount === 'number' ? { message_count: resultCount } : {}),
+              };
+            } else {
+              conversationMeta = { ...prep.conversation, records_ready: true };
+            }
+            if (convKey) {
+              readCache.preparedConversations.set(convKey, conversationMeta);
+            }
           }
-          if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().currentItemId !== id) return;
+          if (isStale()) return;
           const page = await rpc<MessagePage>('chat.messages', {
             ...binding,
             cache_revision: cacheRevision,
@@ -844,21 +1491,222 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
             limit: 80,
             direction: 'backward',
           });
-          if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().currentItemId !== id) return;
-          set({
-            activeConversation: prep.conversation,
+          if (isStale()) return;
+          const updatedConv: ChatConversation = {
+            ...conversationMeta,
+            message_count: page.total,
+            records_ready: true,
+            counts_exact: true,
+          };
+          if (convKey) {
+            readCache.preparedConversations.set(convKey, updatedConv);
+            readCache.chatSessions.set(convKey, {
+              conversation: updatedConv,
+              messages: page.items,
+              messageTotal: page.total,
+              nextCursor: page.next_cursor,
+              prevCursor: page.previous_cursor || null,
+              query: '',
+              dateFrom: '',
+              dateTo: '',
+              returnStack: [],
+              scrollTop: null,
+            });
+          }
+          // 顺带同步左侧列表里该会话的精确消息条数，消除“消息数按需读取”提示
+          set(s => ({
+            activeConversation: updatedConv,
+            items: s.items.map(item =>
+              item.id === id
+                ? { ...item, message_count: page.total, counts_exact: true, records_ready: true }
+                : item,
+            ),
             messages: page.items,
             messageTotal: page.total,
             messagesNextCursor: page.next_cursor,
             messagesPrevCursor: page.previous_cursor || null,
             chatScrollPolicy: { seq: ++chatScrollSeq, mode: 'bottom' },
             messagesLoading: false,
-          });
+          }));
         } catch (err) {
-          if (captured === sourceEpoch && reqSeq === chatRequestSeq && get().currentItemId === id) {
+          if (!isStale()) {
             set({ messagesLoading: false, error: toBackendError(err) });
           }
         }
+      }
+    },
+
+    async loadOverviewSnapshot(force = false) {
+      const status = get().status;
+      if (!status?.connected) return null;
+      const binding = requireBinding();
+      const captured = sourceEpoch;
+      const reqSeq = ++overviewRequestSeq;
+      const isStale = () => captured !== sourceEpoch || reqSeq !== overviewRequestSeq;
+
+      const cacheKey = `${status.account_id}#${status.source_generation}#${get().momentsRevision}#${get().chatRevision}`;
+      if (!force && readCache.overview && readCache.overview.key === cacheKey) {
+        return readCache.overview;
+      }
+
+      try {
+        // 复用已缓存的朋友圈目录与 revision，避免重复读取
+        let momentsRevision = get().momentsRevision;
+        let momentsItems: ArchiveItem[] = [];
+        let momentsTotal = 0;
+
+        const cachedMomentsList = momentsRevision
+          ? readCache.momentsLists.get(readCache.momentsListKey(momentsRevision, ''))
+          : undefined;
+        if (cachedMomentsList && !force) {
+          momentsItems = cachedMomentsList.items;
+          momentsTotal = cachedMomentsList.total;
+        } else {
+          let momentsListRes = await rpc<{
+            items: ArchiveItem[];
+            total: number;
+            loaded: boolean;
+            preview_revision?: string | null;
+          }>('list', { ...binding, domain: 'moments', offset: 0, limit: 120 });
+          if (isStale()) return null;
+
+          if (!momentsListRes.loaded) {
+            const job = await runPreemptiblePrepRpc(
+              'read:moments',
+              () => rpc<Job>('start_job', { ...binding, domain: 'moments', action: 'read' }),
+              isStale,
+            );
+            if (!job || isStale()) return null;
+            set({ activeJob: job, islandDismissed: false });
+            const finished = await waitForJobTerminal(job);
+            if (isStale() || finished.state === 'cancelled') return null;
+            momentsListRes = await rpc('list', { ...binding, domain: 'moments', offset: 0, limit: 120 });
+            if (isStale()) return null;
+          }
+          momentsItems = momentsListRes.items;
+          momentsTotal = momentsListRes.total;
+          momentsRevision = momentsListRes.preview_revision || momentsRevision;
+          if (momentsRevision) {
+            readCache.momentsLists.set(readCache.momentsListKey(momentsRevision, ''), {
+              items: momentsItems,
+              total: momentsTotal,
+              nextOffset: momentsItems.length < momentsTotal ? momentsItems.length : null,
+              revision: momentsRevision,
+            });
+            set({ momentsRevision });
+          }
+        }
+
+        // 复用已缓存的聊天 revision 与按条数排序的会话榜
+        let chatRevision = get().chatRevision;
+        if (!chatRevision) {
+          let chatStatus = await rpc<BackendStatus['chat_cache']>('chat.status', binding);
+          if (isStale()) return null;
+          if (!chatStatus.ready || !chatStatus.cache_revision) {
+            const job = await runPreemptiblePrepRpc(
+              'prepare_cache:chat:on_demand',
+              () => rpc<Job>('chat.prepare_cache', { ...binding, load_mode: 'on_demand' }),
+              isStale,
+            );
+            if (!job || isStale()) return null;
+            set({ activeJob: job, islandDismissed: false });
+            const finished = await waitForJobTerminal(job);
+            if (isStale() || finished.state === 'cancelled') return null;
+            chatStatus = await rpc<BackendStatus['chat_cache']>('chat.status', binding);
+            if (isStale()) return null;
+          }
+          chatRevision = chatStatus.cache_revision || '';
+          if (chatRevision) set({ chatRevision });
+        }
+
+        let chatConversations: ChatConversation[] = [];
+        let chatTotal = 0;
+        if (chatRevision) {
+          const countListKey = readCache.chatListKey(chatRevision, 'all', 'count', '');
+          const cachedTopChats = !force ? readCache.chatLists.get(countListKey) : undefined;
+          if (cachedTopChats) {
+            chatConversations = cachedTopChats.items as ChatConversation[];
+            chatTotal = cachedTopChats.total;
+          } else {
+            const convPage = await rpc<{ items: ChatConversation[]; total: number; next_offset: number | null }>(
+              'chat.conversations',
+              {
+                ...binding,
+                cache_revision: chatRevision,
+                order: 'count',
+                offset: 0,
+                limit: 120,
+              },
+            );
+            if (isStale()) return null;
+            chatConversations = convPage.items;
+            chatTotal = convPage.total;
+            readCache.chatLists.set(countListKey, {
+              items: convPage.items,
+              total: convPage.total,
+              nextOffset: convPage.next_offset,
+              revision: chatRevision,
+            });
+          }
+        }
+
+        const sortedAlbums = [...momentsItems].sort((a, b) => (b.counts?.posts ?? 0) - (a.counts?.posts ?? 0));
+        const featuredAlbum = sortedAlbums[0] || null;
+        let featuredMonths: MomentsMonthsPage | null = null;
+        if (featuredAlbum && momentsRevision) {
+          const albumKey = readCache.momentsAlbumKey(momentsRevision, featuredAlbum.id);
+          const cachedMonths = !force ? readCache.momentsMonths.get(albumKey) : undefined;
+          if (cachedMonths) {
+            featuredMonths = cachedMonths;
+          } else {
+            try {
+              if (!readCache.preparedAlbums.has(albumKey)) {
+                const prep = await runPreemptiblePrepRpc(
+                  `prepare_moments_album:${momentsRevision}:${featuredAlbum.id}`,
+                  () => rpc<{ preview_revision: string; album: MomentsAlbum; job: Job | null }>('moments.prepare_album', {
+                    ...binding,
+                    album_id: featuredAlbum.id,
+                  }),
+                  isStale,
+                );
+                if (!prep || isStale()) return null;
+                if (prep.job) {
+                  set({ activeJob: prep.job, islandDismissed: false });
+                  const finished = await waitForJobTerminal(prep.job);
+                  if (isStale() || finished.state === 'cancelled') return null;
+                }
+                momentsRevision = prep.preview_revision || momentsRevision;
+                readCache.preparedAlbums.set(readCache.momentsAlbumKey(momentsRevision, featuredAlbum.id), prep.album);
+              }
+              featuredMonths = await rpc<MomentsMonthsPage>('moments.months', {
+                ...binding,
+                preview_revision: momentsRevision,
+                album_id: featuredAlbum.id,
+              });
+              readCache.momentsMonths.set(readCache.momentsAlbumKey(momentsRevision, featuredAlbum.id), featuredMonths);
+            } catch {
+              // 月度统计非阻断项
+            }
+          }
+        }
+
+        if (isStale()) return null;
+        const finalKey = `${status.account_id}#${status.source_generation}#${momentsRevision}#${chatRevision}`;
+        const snapshot: OverviewSnapshotCache = {
+          key: finalKey,
+          momentsAlbums: sortedAlbums,
+          momentsTotal,
+          momentsRevision,
+          chatConversations,
+          chatTotal,
+          chatRevision,
+          featuredAlbum,
+          featuredMonths,
+        };
+        readCache.overview = snapshot;
+        return snapshot;
+      } catch {
+        return null;
       }
     },
 
@@ -979,12 +1827,23 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       const binding = requireBinding();
       const captured = sourceEpoch;
       const albumId = album.id;
+      const revision = get().momentsRevision;
+      if (revision) {
+        const cached = readCache.momentsMonths.get(readCache.momentsAlbumKey(revision, albumId));
+        if (cached) {
+          set({ momentsMonths: cached });
+          return;
+        }
+      }
       try {
         const months = await rpc<MomentsMonthsPage>('moments.months', {
           ...binding,
-          preview_revision: get().momentsRevision,
+          preview_revision: revision,
           album_id: albumId,
         });
+        if (revision) {
+          readCache.momentsMonths.set(readCache.momentsAlbumKey(revision, albumId), months);
+        }
         if (captured === sourceEpoch && get().momentsAlbum?.id === albumId) {
           set({ momentsMonths: months });
         }
@@ -1017,7 +1876,7 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       const captured = sourceEpoch;
       const reqSeq = ++chatRequestSeq;
       const convId = conv.id;
-      set({ messagesLoading: true, error: null });
+      set({ messagesLoading: true, messagesLoadingOlder: false, messagesLoadingNewer: false, error: null });
       try {
         const trimmed = query.trim();
         const base: Record<string, unknown> = {
@@ -1052,14 +1911,109 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       }
     },
 
+    async jumpToChatDate(date) {
+      const conv = get().activeConversation;
+      if (!conv || !date) return;
+      const binding = requireBinding();
+      const captured = sourceEpoch;
+      const reqSeq = ++chatRequestSeq;
+      const convId = conv.id;
+      const cacheRevision = get().chatRevision;
+      set({ messagesLoading: true, messagesLoadingOlder: false, messagesLoadingNewer: false, error: null });
+      try {
+        const loc = await rpc<{ date?: string; matches?: number; message_id?: string | null }>('chat.locate', {
+          ...binding,
+          cache_revision: cacheRevision,
+          conversation_id: convId,
+          date,
+        });
+        if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().activeConversation?.id !== convId) return;
+        if (!loc.message_id) {
+          set({ messagesLoading: false });
+          get().showToast(`${date} 暂无聊天记录`);
+          return;
+        }
+        const anchor = loc.message_id;
+        // 以目标日期首条消息为锚点拉取连续完整时间线（不设日期硬过滤），并预取前 20 条上文便于直接向上翻阅
+        const forwardPage = await rpc<MessagePage>('chat.messages', {
+          ...binding,
+          cache_revision: cacheRevision,
+          conversation_id: convId,
+          anchor_id: anchor,
+          direction: 'forward',
+          limit: 70,
+        });
+        if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().activeConversation?.id !== convId) return;
+
+        let combined = forwardPage.items;
+        let prevCursor = forwardPage.previous_cursor || null;
+        if (prevCursor) {
+          try {
+            const olderPage = await rpc<MessagePage>('chat.messages', {
+              ...binding,
+              cache_revision: cacheRevision,
+              conversation_id: convId,
+              cursor: prevCursor,
+              direction: 'backward',
+              limit: 20,
+            });
+            if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().activeConversation?.id !== convId) return;
+            const seen = new Set(forwardPage.items.map(m => m.message_id));
+            const uniqueOlder = olderPage.items.filter(m => !seen.has(m.message_id));
+            combined = [...uniqueOlder, ...forwardPage.items];
+            prevCursor = olderPage.previous_cursor || null;
+          } catch {
+            // 预取前文失败不影响主日期定位
+          }
+        }
+
+        set({
+          chatQuery: '',
+          chatDateFrom: '',
+          chatDateTo: '',
+          messages: combined,
+          messageTotal: forwardPage.total,
+          messagesNextCursor: forwardPage.next_cursor,
+          messagesPrevCursor: prevCursor,
+          chatScrollPolicy: { seq: ++chatScrollSeq, mode: 'anchor-top', targetId: anchor },
+          messagesLoading: false,
+        });
+        const dayCount = typeof loc.matches === 'number' && loc.matches > 0 ? `（当天 ${loc.matches} 条）` : '';
+        get().showToast(`已定位至 ${date}${dayCount}`);
+      } catch (err) {
+        if (captured === sourceEpoch && reqSeq === chatRequestSeq) {
+          set({ messagesLoading: false, error: toBackendError(err) });
+        }
+      }
+    },
+
+    async jumpToChatLatest() {
+      const { activeConversation, messagesNextCursor, chatQuery, chatDateFrom, chatDateTo } = get();
+      if (!activeConversation) return;
+      // 若已在最新完整时间线窗口中，直接平滑回到底部，零网络请求
+      if (!messagesNextCursor && !chatQuery && !chatDateFrom && !chatDateTo) {
+        set({ chatScrollPolicy: { seq: ++chatScrollSeq, mode: 'bottom' } });
+        return;
+      }
+      await get().applyChatFilters('', '', '');
+    },
+
     async loadOlderMessages() {
-      const { activeConversation, messagesPrevCursor, messagesLoading, chatRevision, chatDateFrom, chatDateTo } = get();
-      if (!activeConversation || !messagesPrevCursor || messagesLoading) return 0;
+      const {
+        activeConversation,
+        messagesPrevCursor,
+        messagesLoading,
+        messagesLoadingOlder,
+        chatRevision,
+        chatDateFrom,
+        chatDateTo,
+      } = get();
+      if (!activeConversation || !messagesPrevCursor || messagesLoading || messagesLoadingOlder) return 0;
       const binding = requireBinding();
       const captured = sourceEpoch;
       const reqSeq = chatRequestSeq;
       const convId = activeConversation.id;
-      set({ messagesLoading: true });
+      set({ messagesLoadingOlder: true });
       try {
         const params: Record<string, unknown> = {
           ...binding,
@@ -1073,28 +2027,43 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
         if (chatDateTo) params.date_to = chatDateTo;
         const page = await rpc<MessagePage>('chat.messages', params);
         if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().activeConversation?.id !== convId) return 0;
-        set(s => ({
-          messages: [...page.items, ...s.messages],
-          messagesPrevCursor: page.previous_cursor || null,
-          messagesLoading: false,
-        }));
-        return page.items.length;
+        let addedCount = 0;
+        set(s => {
+          const existing = new Set(s.messages.map(m => m.message_id));
+          const uniqueOlder = page.items.filter(m => !existing.has(m.message_id));
+          addedCount = uniqueOlder.length;
+          return {
+            messages: [...uniqueOlder, ...s.messages],
+            messagesPrevCursor: page.previous_cursor || null,
+            messagesLoadingOlder: false,
+          };
+        });
+        return addedCount;
       } catch (err) {
         if (captured === sourceEpoch && reqSeq === chatRequestSeq) {
-          set({ messagesLoading: false, error: toBackendError(err) });
+          set({ messagesLoadingOlder: false, error: toBackendError(err) });
         }
         return 0;
       }
     },
 
     async loadNewerMessages() {
-      const { activeConversation, messagesNextCursor, messagesLoading, chatRevision, chatQuery, chatDateFrom, chatDateTo } = get();
-      if (!activeConversation || !messagesNextCursor || messagesLoading) return;
+      const {
+        activeConversation,
+        messagesNextCursor,
+        messagesLoading,
+        messagesLoadingNewer,
+        chatRevision,
+        chatQuery,
+        chatDateFrom,
+        chatDateTo,
+      } = get();
+      if (!activeConversation || !messagesNextCursor || messagesLoading || messagesLoadingNewer) return 0;
       const binding = requireBinding();
       const captured = sourceEpoch;
       const reqSeq = chatRequestSeq;
       const convId = activeConversation.id;
-      set({ messagesLoading: true });
+      set({ messagesLoadingNewer: true });
       try {
         const params: Record<string, unknown> = {
           ...binding,
@@ -1108,16 +2077,24 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
         const page = chatQuery
           ? await rpc<MessagePage>('chat.search', { ...params, query: chatQuery })
           : await rpc<MessagePage>('chat.messages', { ...params, direction: 'forward' });
-        if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().activeConversation?.id !== convId) return;
-        set(s => ({
-          messages: [...s.messages, ...page.items],
-          messagesNextCursor: page.next_cursor,
-          messagesLoading: false,
-        }));
+        if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().activeConversation?.id !== convId) return 0;
+        let addedCount = 0;
+        set(s => {
+          const existing = new Set(s.messages.map(m => m.message_id));
+          const uniqueNewer = page.items.filter(m => !existing.has(m.message_id));
+          addedCount = uniqueNewer.length;
+          return {
+            messages: [...s.messages, ...uniqueNewer],
+            messagesNextCursor: page.next_cursor,
+            messagesLoadingNewer: false,
+          };
+        });
+        return addedCount;
       } catch (err) {
         if (captured === sourceEpoch && reqSeq === chatRequestSeq) {
-          set({ messagesLoading: false, error: toBackendError(err) });
+          set({ messagesLoadingNewer: false, error: toBackendError(err) });
         }
+        return 0;
       }
     },
 
@@ -1125,14 +2102,29 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       const conv = get().activeConversation;
       if (!conv) return;
       const binding = requireBinding();
+      const revision = get().chatRevision;
+      const cacheKey = revision ? readCache.chatDatesKey(revision, conv.id, month) : '';
+      if (cacheKey) {
+        const cached = readCache.chatDates.get(cacheKey);
+        if (cached) {
+          set({ chatDates: cached, chatDatesLoading: false });
+          return;
+        }
+      }
       set({ chatDatesLoading: true });
       try {
         const dates = await rpc<ChatDatesPage>('chat.dates', {
           ...binding,
-          cache_revision: get().chatRevision,
+          cache_revision: revision,
           conversation_id: conv.id,
           ...(month ? { month } : {}),
         });
+        if (revision) {
+          readCache.chatDates.set(readCache.chatDatesKey(revision, conv.id, month), dates);
+          if (dates.month) {
+            readCache.chatDates.set(readCache.chatDatesKey(revision, conv.id, dates.month), dates);
+          }
+        }
         if (get().activeConversation?.id === conv.id) {
           set({ chatDates: dates, chatDatesLoading: false });
         }
@@ -1145,20 +2137,50 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       const conv = get().activeConversation;
       if (!conv) return;
       const binding = requireBinding();
+      const revision = get().chatRevision;
+      const convKey = revision ? readCache.chatConvKey(revision, conv.id) : '';
+      if (convKey) {
+        const cached = readCache.chatDetails.get(convKey);
+        if (cached) {
+          set({ conversationDetail: cached, conversationDetailLoading: false });
+          return;
+        }
+      }
       set({ conversationDetailLoading: true });
       try {
         const detail = await rpc<ChatConversationDetail>('chat.conversation', {
           ...binding,
-          cache_revision: get().chatRevision,
+          cache_revision: revision,
           conversation_id: conv.id,
           offset: 0,
           limit: 60,
         });
+        if (convKey) {
+          readCache.chatDetails.set(convKey, detail);
+        }
         if (get().activeConversation?.id === conv.id) {
           set({ conversationDetail: detail, conversationDetailLoading: false });
         }
       } catch {
         set({ conversationDetailLoading: false });
+      }
+    },
+
+    setChatSelfSender(username, displayName) {
+      const accountId = get().status?.account_id;
+      if (!accountId) return;
+      const trimmed = typeof username === 'string' ? username.trim() : '';
+      set(s => {
+        const next = { ...s.selfSenderByAccount };
+        if (trimmed) next[accountId] = trimmed;
+        else delete next[accountId];
+        saveSelfSenders(next);
+        return { selfSenderByAccount: next };
+      });
+      if (trimmed) {
+        get().showToast(`已将「${displayName || '所选成员'}」设为本人（靠右显示，同账号通用）`);
+      } else {
+        get().showToast('已取消本人视角，恢复默认展示');
       }
     },
 
@@ -1193,23 +2215,44 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
           throw new ApiFailure({ code: 'locate_missing', message: '目标原消息不在当前会话缓存中。' });
         }
         const anchor = loc.message_id;
+        const cacheRevision = get().chatRevision;
         const page = await rpc<MessagePage>('chat.messages', {
           ...binding,
-          cache_revision: get().chatRevision,
+          cache_revision: cacheRevision,
           conversation_id: convId,
           anchor_id: anchor,
           direction: 'forward',
-          limit: 80,
+          limit: 70,
         });
         if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().activeConversation?.id !== convId) return;
+        let combined = page.items;
+        let prevCursor = page.previous_cursor || null;
+        if (prevCursor) {
+          try {
+            const olderPage = await rpc<MessagePage>('chat.messages', {
+              ...binding,
+              cache_revision: cacheRevision,
+              conversation_id: convId,
+              cursor: prevCursor,
+              direction: 'backward',
+              limit: 20,
+            });
+            if (captured !== sourceEpoch || reqSeq !== chatRequestSeq || get().activeConversation?.id !== convId) return;
+            const seen = new Set(page.items.map(m => m.message_id));
+            combined = [...olderPage.items.filter(m => !seen.has(m.message_id)), ...page.items];
+            prevCursor = olderPage.previous_cursor || null;
+          } catch {
+            // 预取前文失败不影响目标定位
+          }
+        }
         set(s => ({
           chatQuery: '',
           chatDateFrom: '',
           chatDateTo: '',
-          messages: page.items,
+          messages: combined,
           messageTotal: page.total,
           messagesNextCursor: page.next_cursor,
-          messagesPrevCursor: page.previous_cursor || null,
+          messagesPrevCursor: prevCursor,
           chatReturnStack: [...s.chatReturnStack.slice(-7), snapshot],
           chatScrollPolicy: { seq: ++chatScrollSeq, mode: 'highlight', targetId: anchor },
           messagesLoading: false,
@@ -1238,17 +2281,34 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
       });
     },
 
+    rememberChatScrollTop(conversationId, scrollTop) {
+      const revision = get().chatRevision;
+      if (!revision || !conversationId || !Number.isFinite(scrollTop)) return;
+      const convKey = readCache.chatConvKey(revision, conversationId);
+      chatScrollPositions.set(convKey, Math.max(0, Math.round(scrollTop)));
+      if (chatScrollPositions.size > 48) {
+        const oldest = chatScrollPositions.keys().next().value;
+        if (oldest) chatScrollPositions.delete(oldest);
+      }
+    },
+
     async expandChatRecord(messageId) {
       const conv = get().activeConversation;
       if (!conv) return null;
       const binding = requireBinding();
+      const revision = get().chatRevision;
+      const recordKey = revision ? readCache.chatRecordKey(revision, conv.id, messageId) : '';
+      if (recordKey) {
+        const cached = readCache.chatRecords.get(recordKey);
+        if (cached !== undefined) return cached;
+      }
       try {
         let offset = 0;
         let text = '';
         while (true) {
           const chunk = await rpc<{ offset: number; text: string; next_offset: number | null }>('chat.record', {
             ...binding,
-            cache_revision: get().chatRevision,
+            cache_revision: revision,
             conversation_id: conv.id,
             message_id: messageId,
             field: 'content_text',
@@ -1258,6 +2318,9 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
           text += chunk.text;
           if (chunk.next_offset === null || text.length > 512 * 1024) break;
           offset = chunk.next_offset;
+        }
+        if (recordKey) {
+          readCache.chatRecords.set(recordKey, text);
         }
         return text;
       } catch (err) {
@@ -1384,6 +2447,12 @@ export const useArchiveStore = create<ArchiveState>((set, get) => {
 
         if (scope !== 'all' && selectedIds.length === 0) {
           throw new ApiFailure({ code: 'empty_selection', message: '请先选择至少一个导出目标。' });
+        }
+
+        // 若后台恰好在执行一个只读预览准备任务，先静默停止再启动导出，避免导出按钮报 busy
+        const prepDecision = await preemptOldReadJobIfPossible(null, get().activeJob, () => false);
+        if (prepDecision === 'blocked_export') {
+          throw new ApiFailure({ code: 'busy', message: '当前已有导出或连接任务正在运行，请等待完成或先停止。' });
         }
 
         let job: Job;

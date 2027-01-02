@@ -28,9 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "WebView2.h"
@@ -255,12 +253,31 @@ struct AppConfig {
     std::wstring static_dir_override;
 };
 
+// 纯 Win32 轻量互斥锁（彻底避免链接 MinGW libwinpthread 动态库）
+class Win32Mutex {
+public:
+    Win32Mutex() { InitializeCriticalSection(&cs_); }
+    ~Win32Mutex() { DeleteCriticalSection(&cs_); }
+    void Lock() { EnterCriticalSection(&cs_); }
+    void Unlock() { LeaveCriticalSection(&cs_); }
+private:
+    CRITICAL_SECTION cs_{};
+};
+
+class Win32LockGuard {
+public:
+    explicit Win32LockGuard(Win32Mutex& m) : m_(m) { m_.Lock(); }
+    ~Win32LockGuard() { m_.Unlock(); }
+private:
+    Win32Mutex& m_;
+};
+
 struct AppState {
     AppConfig config;
     std::wstring exe_dir;
     std::wstring user_data_dir;
     std::wstring log_path;
-    std::mutex log_mutex;
+    Win32Mutex log_mutex;
 
     HANDLE job_handle = nullptr;
     HANDLE backend_process = nullptr;
@@ -273,6 +290,7 @@ struct AppState {
     ICoreWebView2Controller* controller = nullptr;
     ICoreWebView2* webview = nullptr;
     HMODULE loader_dll = nullptr;
+    std::wstring pending_update_script;
     bool selftest_finished = false;
     int exit_code = 0;
 };
@@ -281,7 +299,7 @@ AppState g_app;
 
 void WriteLog(const std::string& level, const std::string& msg) {
     if (g_app.log_path.empty()) return;
-    std::lock_guard<std::mutex> lock(g_app.log_mutex);
+    Win32LockGuard lock(g_app.log_mutex);
     HANDLE hFile = CreateFileW(g_app.log_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return;
@@ -395,6 +413,7 @@ bool StartBackendServer(std::wstring& error_out) {
     std::wstring cmd = QuoteArg(backend_exe) +
                        L" --parent-pid " + std::to_wstring(GetCurrentProcessId()) +
                        L" --static-dir " + QuoteArg(static_dir) +
+                       L" --app-dir " + QuoteArg(g_app.exe_dir) +
                        L" --cache-dir " + QuoteArg(cache_dir) +
                        L" --data-dir " + QuoteArg(backend_data_dir);
     if (g_app.config.demo) cmd += L" --demo";
@@ -416,7 +435,7 @@ bool StartBackendServer(std::wstring& error_out) {
     g_app.job_handle = CreateJobObjectW(nullptr, nullptr);
     if (g_app.job_handle) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         SetInformationJobObject(g_app.job_handle, JobObjectExtendedLimitInformation, &info, sizeof(info));
     }
 
@@ -455,50 +474,121 @@ bool StartBackendServer(std::wstring& error_out) {
     CloseHandle(pi.hThread);
     g_app.backend_process = pi.hProcess;
 
-    // 后台线程持续排空 stderr 并落盘日志，避免子进程缓冲区写满阻塞
-    std::thread([stderr_read]() {
-        char buf[1024];
-        DWORD n = 0;
-        while (ReadFile(stderr_read, buf, sizeof(buf) - 1, &n, nullptr) && n > 0) {
-            buf[n] = '\0';
-            WriteLog("BACKEND_ERR", std::string(buf, n));
-        }
+    // 使用纯 Win32 线程排空 stderr 与读取首行握手包，彻底消除对 libwinpthread-1.dll 的任何依赖
+    struct StderrDrainCtx {
+        HANDLE pipe;
+    };
+    auto* err_ctx = new StderrDrainCtx{stderr_read};
+    HANDLE err_thread = CreateThread(
+        nullptr, 0,
+        [](LPVOID param) -> DWORD {
+            auto* ctx = static_cast<StderrDrainCtx*>(param);
+            HANDLE pipe = ctx->pipe;
+            delete ctx;
+            char buf[1024];
+            DWORD n = 0;
+            while (ReadFile(pipe, buf, sizeof(buf) - 1, &n, nullptr) && n > 0) {
+                buf[n] = '\0';
+                WriteLog("BACKEND_ERR", std::string(buf, n));
+            }
+            CloseHandle(pipe);
+            return 0;
+        },
+        err_ctx, 0, nullptr);
+    if (err_thread) {
+        CloseHandle(err_thread);
+    } else {
+        delete err_ctx;
         CloseHandle(stderr_read);
-    }).detach();
-
-    // 带超时读取 stdout 首行 UTF-8 JSON 握手包
-    std::string handshake_line;
-    std::atomic<bool> got_line{false};
-    std::thread reader([stdout_read, &handshake_line, &got_line]() {
-        char ch = 0;
-        DWORD n = 0;
-        while (ReadFile(stdout_read, &ch, 1, &n, nullptr) && n == 1) {
-            if (ch == '\n') {
-                got_line.store(true);
-                break;
-            }
-            if (ch != '\r' && handshake_line.size() < 8192) {
-                handshake_line.push_back(ch);
-            }
-        }
-        // 继续排空后续 stdout 防止子进程背压阻塞
-        char drain[512];
-        while (ReadFile(stdout_read, drain, sizeof(drain), &n, nullptr) && n > 0) {}
-        CloseHandle(stdout_read);
-    });
-
-    const ULONGLONG deadline = GetTickCount64() + 15000;
-    while (!got_line.load() && GetTickCount64() < deadline) {
-        if (WaitForSingleObject(g_app.backend_process, 40) == WAIT_OBJECT_0) break;
     }
 
-    if (!got_line.load()) {
+    struct HandshakeCtx {
+        HANDLE pipe;
+        HANDLE ready_event;
+        Win32Mutex line_mutex;
+        std::string line;
+        std::atomic<bool> got_line{false};
+        std::atomic<int> ref_count{2};
+
+        void Release() {
+            if (ref_count.fetch_sub(1) == 1) {
+                if (ready_event) CloseHandle(ready_event);
+                delete this;
+            }
+        }
+    };
+
+    auto* hs_ctx = new HandshakeCtx();
+    hs_ctx->pipe = stdout_read;
+    hs_ctx->ready_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+    HANDLE reader_thread = CreateThread(
+        nullptr, 0,
+        [](LPVOID param) -> DWORD {
+            auto* ctx = static_cast<HandshakeCtx*>(param);
+            char ch = 0;
+            DWORD n = 0;
+            std::string local_line;
+            while (ReadFile(ctx->pipe, &ch, 1, &n, nullptr) && n == 1) {
+                if (ch == '\n') {
+                    {
+                        Win32LockGuard guard(ctx->line_mutex);
+                        ctx->line = std::move(local_line);
+                    }
+                    ctx->got_line.store(true);
+                    if (ctx->ready_event) SetEvent(ctx->ready_event);
+                    break;
+                }
+                if (ch != '\r' && local_line.size() < 8192) {
+                    local_line.push_back(ch);
+                }
+            }
+            // 继续排空后续 stdout 防止子进程背压阻塞
+            char drain[512];
+            while (ReadFile(ctx->pipe, drain, sizeof(drain), &n, nullptr) && n > 0) {}
+            CloseHandle(ctx->pipe);
+            ctx->Release();
+            return 0;
+        },
+        hs_ctx, 0, nullptr);
+
+    if (!reader_thread) {
+        CloseHandle(stdout_read);
+        hs_ctx->Release();
+        hs_ctx->Release();
         TerminateProcess(g_app.backend_process, 1);
-        reader.join();
+        error_out = L"\u521b\u5efa\u540e\u53f0\u63e1\u624b\u76d1\u542c\u7ebf\u7a0b\u5931\u8d25\u3002";
+        return false;
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + 15000;
+    while (!hs_ctx->got_line.load() && GetTickCount64() < deadline) {
+        HANDLE waits[2] = {hs_ctx->ready_event, g_app.backend_process};
+        DWORD wr = WaitForMultipleObjects(hs_ctx->ready_event ? 2 : 1,
+                                          hs_ctx->ready_event ? waits : &g_app.backend_process,
+                                          FALSE, 40);
+        if (hs_ctx->got_line.load()) break;
+        if ((hs_ctx->ready_event && wr == WAIT_OBJECT_0 + 1) || (!hs_ctx->ready_event && wr == WAIT_OBJECT_0)) {
+            break;
+        }
+    }
+
+    if (!hs_ctx->got_line.load()) {
+        TerminateProcess(g_app.backend_process, 1);
+        WaitForSingleObject(reader_thread, 3000);
+        CloseHandle(reader_thread);
+        hs_ctx->Release();
         error_out = L"\u7b49\u5f85\u540e\u53f0\u5e76\u53d1\u670d\u52a1\u542f\u52a8\u63e1\u624b\u8d85\u65f6\u3002";
         return false;
     }
-    reader.detach();
+
+    std::string handshake_line;
+    {
+        Win32LockGuard guard(hs_ctx->line_mutex);
+        handshake_line = hs_ctx->line;
+    }
+    CloseHandle(reader_thread);
+    hs_ctx->Release();
 
     int port = 0;
     std::string token, boot_code;
@@ -547,6 +637,47 @@ void HandleWebMessage(const std::string& raw_json) {
             } else if (action == "close") {
                 PostMessageW(g_app.hwnd, WM_CLOSE, 0, 0);
             }
+        }
+        return;
+    }
+
+    if (op == "reloadApp") {
+        if (g_app.webview) {
+            g_app.webview->Reload();
+        }
+        return;
+    }
+
+    if (op == "quitForUpdate") {
+        std::string script_utf8;
+        if (ExtractJsonString(raw_json, "scriptPath", script_utf8) && !script_utf8.empty()) {
+            std::wstring wscript = Utf8ToWide(script_utf8);
+            // 仅允许执行本程序隔离数据目录下的 .ps1 更新脚本，禁止目录穿越
+            wchar_t full_script[32768];
+            wchar_t full_data[32768];
+            DWORD n_s = GetFullPathNameW(wscript.c_str(), static_cast<DWORD>(std::size(full_script)), full_script, nullptr);
+            DWORD n_d = GetFullPathNameW(g_app.user_data_dir.c_str(), static_cast<DWORD>(std::size(full_data)), full_data, nullptr);
+            if (n_s > 0 && n_d > 0) {
+                std::wstring norm_script(full_script, n_s);
+                std::wstring norm_data(full_data, n_d);
+                if (!norm_data.empty() && norm_data.back() != L'\\') norm_data.push_back(L'\\');
+                const bool in_data_dir =
+                    norm_script.size() > norm_data.size() &&
+                    _wcsnicmp(norm_script.c_str(), norm_data.c_str(), norm_data.size()) == 0;
+                const bool is_ps1 =
+                    norm_script.size() > 4 &&
+                    _wcsicmp(norm_script.c_str() + norm_script.size() - 4, L".ps1") == 0;
+                if (in_data_dir && is_ps1 && PathExists(norm_script)) {
+                    g_app.pending_update_script = norm_script;
+                    WriteLog("INFO", "Accepted host-managed upgrade script: " + WideToUtf8(norm_script));
+                } else {
+                    WriteLog("ERROR", "Rejected untrusted upgrade script path");
+                }
+            }
+        }
+        WriteLog("INFO", "Quitting native host for full package upgrade");
+        if (g_app.hwnd) {
+            PostMessageW(g_app.hwnd, WM_CLOSE, 0, 0);
         }
         return;
     }
@@ -647,6 +778,9 @@ std::wstring BuildInitScript() {
     openExternal: url => callHost('openExternal', { url: url || '' }).then(() => undefined),
     setTheme: dark => window.chrome.webview.postMessage(JSON.stringify({ op: 'setTheme', dark: !!dark })),
     windowAction: action => window.chrome.webview.postMessage(JSON.stringify({ op: 'windowAction', action })),
+    reloadApp: () => window.chrome.webview.postMessage(JSON.stringify({ op: 'reloadApp' })),
+    quitForUpdate: scriptPath => window.chrome.webview.postMessage(JSON.stringify({ op: 'quitForUpdate', scriptPath: scriptPath || '' })),
+    supportsHostManagedUpdate: true,
   };
   window.addEventListener('error', e => {
     try {
@@ -1130,11 +1264,48 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
-    // 销毁 Job Object 自动优雅回收全部后台进程
+    // 销毁 Job Object 自动优雅回收全部后台进程，并等待后台退出释放文件占用锁
     if (g_app.job_handle) { CloseHandle(g_app.job_handle); g_app.job_handle = nullptr; }
-    if (g_app.backend_process) { CloseHandle(g_app.backend_process); g_app.backend_process = nullptr; }
+    if (g_app.backend_process) {
+        WaitForSingleObject(g_app.backend_process, 3000);
+        CloseHandle(g_app.backend_process);
+        g_app.backend_process = nullptr;
+    }
     if (g_app.loader_dll) { FreeLibrary(g_app.loader_dll); g_app.loader_dll = nullptr; }
-    if (single_mutex) CloseHandle(single_mutex);
+    if (single_mutex) { CloseHandle(single_mutex); single_mutex = nullptr; }
+
+    // 必须在释放后台进程、WebView2Loader.dll 与单实例互斥锁之后，由脱离 Job Object 的宿主独立拉起更新器脚本
+    if (!g_app.pending_update_script.empty() && PathExists(g_app.pending_update_script)) {
+        wchar_t sys_dir[MAX_PATH];
+        UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+        std::wstring ps_exe = (sys_len > 0 && sys_len < MAX_PATH)
+                                  ? (std::wstring(sys_dir, sys_len) + L"\\WindowsPowerShell\\v1.0\\powershell.exe")
+                                  : L"powershell.exe";
+        std::wstring cmd = QuoteArg(ps_exe) +
+                           L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " +
+                           QuoteArg(g_app.pending_update_script);
+        std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+        mutable_cmd.push_back(L'\0');
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        // 严禁将 CREATE_NO_WINDOW 与 DETACHED_PROCESS 组合，否则 Windows PowerShell 5.1 会不执行脚本直接静默退出
+        BOOL launched = CreateProcessW(
+            nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            nullptr, nullptr, &si, &pi);
+        if (launched) {
+            WriteLog("INFO", "Launched detached PowerShell updater pid=" + std::to_string(pi.dwProcessId));
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        } else {
+            WriteLog("ERROR", "Failed to launch updater script, err=" + std::to_string(GetLastError()));
+        }
+    }
+
     CoUninitialize();
     return static_cast<int>(msg.wParam);
 }

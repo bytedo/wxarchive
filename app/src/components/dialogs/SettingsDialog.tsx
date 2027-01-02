@@ -3,7 +3,7 @@
  */
 import { useEffect, useState } from 'react';
 import * as Switch from '@radix-ui/react-switch';
-import { FolderOpen, Monitor, Moon, Sun } from 'lucide-react';
+import { FolderOpen, Loader2, Monitor, Moon, RefreshCw, RotateCcw, Sparkles, Sun } from 'lucide-react';
 import { pickDirectory } from '@/lib/api';
 import { useArchiveStore } from '@/store/useArchiveStore';
 import type { ThemeMode } from '@/types/archive';
@@ -48,13 +48,22 @@ export function SettingsDialog({
   const theme = useArchiveStore(s => s.theme);
   const reducedMotion = useArchiveStore(s => s.reducedMotion);
   const autoLoadRemoteThumbs = useArchiveStore(s => s.autoLoadRemoteThumbs);
+  const autoCheckUpdates = useArchiveStore(s => s.autoCheckUpdates);
+  const updateStatus = useArchiveStore(s => s.updateStatus);
+  const appVersion = useArchiveStore(s => s.description?.version);
   const settings = useArchiveStore(s => s.settings);
   const setTheme = useArchiveStore(s => s.setTheme);
   const setReducedMotion = useArchiveStore(s => s.setReducedMotion);
   const setAutoLoadRemoteThumbs = useArchiveStore(s => s.setAutoLoadRemoteThumbs);
+  const setAutoCheckUpdates = useArchiveStore(s => s.setAutoCheckUpdates);
+  const checkForUpdates = useArchiveStore(s => s.checkForUpdates);
+  const setUpdateDialogOpen = useArchiveStore(s => s.setUpdateDialogOpen);
+  const rollbackHotUi = useArchiveStore(s => s.rollbackHotUi);
   const saveSettings = useArchiveStore(s => s.saveSettings);
 
   const [output, setOutput] = useState(settings.output);
+  const checkingUpdate = updateStatus?.state === 'checking';
+  const hasUpdate = Boolean(updateStatus?.has_update || updateStatus?.state === 'ready_reload' || updateStatus?.state === 'ready_restart');
 
   useEffect(() => {
     if (open) {
@@ -98,6 +107,77 @@ export function SettingsDialog({
           label="减弱过渡动效"
           hint="开启后关闭弹簧与微交互动画，获得更静谧的阅读体验"
         />
+
+        <AppleSwitch
+          checked={autoCheckUpdates}
+          onCheckedChange={setAutoCheckUpdates}
+          label="启动时自动检查更新"
+          hint="每次启动自动检测仓库 CHANGELOG.md 新版本并弹出更新内容提示"
+        />
+
+        <div>
+          <div className="mb-1.5 text-[13px] font-medium text-[var(--text-primary)]">软件版本与热更新</div>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)] tabular-nums">
+                <span>微信归档 v{updateStatus?.effective_version || appVersion || '2.1.0'}</span>
+                {updateStatus?.hot_ui_active && (
+                  <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
+                    热更界面
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)]">
+                {updateStatus?.message || '与 GitHub Release 自动同步版本更新'}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {updateStatus?.hot_ui_active && (
+                <button
+                  type="button"
+                  onClick={() => void rollbackHotUi()}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>恢复内置</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => {
+                  if (hasUpdate) {
+                    onOpenChange(false);
+                    setUpdateDialogOpen(true);
+                  } else {
+                    void checkForUpdates(true, false);
+                  }
+                }}
+                className={
+                  hasUpdate
+                    ? 'inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-white hover:opacity-90 cursor-pointer'
+                    : 'inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer'
+                }
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : hasUpdate ? (
+                  <Sparkles className="h-3.5 w-3.5" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {checkingUpdate
+                    ? '检查中…'
+                    : hasUpdate
+                      ? `更新至 v${updateStatus?.latest?.version || updateStatus?.staged_version}`
+                      : '检查更新'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
 
         <div>
           <div className="mb-1.5 text-[13px] font-medium text-[var(--text-primary)]">默认导出目录</div>
